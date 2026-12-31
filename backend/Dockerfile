@@ -1,5 +1,6 @@
 # 多阶段构建 - 开发环境
-FROM golang:1.25-alpine AS development
+# Go 版本需与 backend/go.mod 的 go 指令保持一致
+FROM golang:1.27-alpine AS development
 
 # 安装必要的工具
 RUN apk add --no-cache git wget ca-certificates
@@ -25,8 +26,8 @@ EXPOSE 8080
 # 默认命令（在 docker-compose 中会被覆盖）
 CMD ["go", "run", "./cmd/api/main.go"]
 
-# 生产环境构建（预留）
-FROM golang:1.25-alpine AS builder
+# 生产环境构建
+FROM golang:1.27-alpine AS builder
 
 # 安装必要的工具
 RUN apk add --no-cache git ca-certificates
@@ -49,6 +50,10 @@ RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/api
 # 编译 Worker 服务
 RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/worker ./cmd/worker/main.go
 
+# 编译 CLI（含 migrate 子命令）：让部署环境能在同一个镜像里跑一次性迁移，
+# 不必为了建表再单独准备一套 Go 构建环境
+RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/cli ./cmd/cli/main.go
+
 # 最终镜像
 FROM alpine:latest
 
@@ -59,9 +64,19 @@ RUN apk add --no-cache ca-certificates tzdata
 RUN addgroup -g 1000 appgroup && \
     adduser -u 1000 -G appgroup -s /bin/sh -D appuser
 
+# WORKDIR 固定为 /app：cmd/cli 用 file://migrations 相对路径读迁移脚本，
+# config 用 configs/{APP_ENV}.yaml 相对路径读配置，cwd 不固定则两者都找不到文件
+WORKDIR /app
+
+# 迁移脚本与配置模板一并打进镜像，让建表与按环境加载配置在容器里开箱可用；
+# 只拷 *.yaml，.env 由部署环境注入，不把密钥封进镜像
+COPY --chown=appuser:appgroup backend/migrations ./migrations
+COPY --chown=appuser:appgroup backend/configs/*.yaml ./configs/
+
 # 从 builder 复制二进制文件
 COPY --from=builder --chown=appuser:appgroup /app/api /app/api
 COPY --from=builder --chown=appuser:appgroup /app/worker /app/worker
+COPY --from=builder --chown=appuser:appgroup /app/cli /app/cli
 
 # 切换到非 root 用户
 USER appuser

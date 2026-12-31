@@ -1,4 +1,18 @@
-version: '3.8'
+# api / worker / migrate 共用同一份应用环境变量。
+# 配置校验对所有进程生效（config.Validate 会检查 jwt.secret 等），
+# 因此密钥必须一并下发：只给 api 不给 worker，worker 会启动即退出并反复重启。
+x-app-environment: &app-environment
+  APP_ENV: development
+  APP_DATABASE_HOST: postgres
+  APP_DATABASE_PORT: "5432"
+  APP_DATABASE_NAME: go_ddd_scaffold
+  APP_DATABASE_USER: postgres
+  APP_DATABASE_PASSWORD: postgres
+  APP_DATABASE_SSL_MODE: disable
+  APP_REDIS_ADDR: redis:6379
+  APP_ASYNQ_ADDR: redis:6379
+  # 密钥不入仓：由宿主环境或仓库根 .env 提供，缺失时 compose 直接报错而不是带着弱密钥跑起来
+  APP_JWT_SECRET: ${APP_JWT_SECRET:?请设置 APP_JWT_SECRET（可用 make gen-secret 生成）}
 
 services:
   # PostgreSQL 数据库
@@ -14,7 +28,9 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ../migrations:/docker-entrypoint-initdb.d:ro
+      # 不挂 migrations 到 /docker-entrypoint-initdb.d：initdb 会把 .down.sql 也按字典序执行，
+      # 且不会写 schema_migrations，后续 `cli migrate up` 会把已应用的迁移再跑一遍。
+      # schema 的唯一入口是下面的 migrate 服务（golang-migrate）。
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -41,6 +57,29 @@ services:
     networks:
       - ddd-scaffold-network
 
+  # 迁移服务：一次性把 schema 建好，api/worker 等它跑完再启动。
+  # 单独成服务而不是附在 api 的 command 里，是为了让 worker 也获得同样的启动屏障。
+  migrate:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    container_name: ddd-scaffold-migrate
+    restart: "no"
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ..:/app
+      - /go/pkg/mod
+    command: >
+      sh -c "
+        cd /app/backend &&
+        go run ./cmd/cli migrate up
+      "
+    networks:
+      - ddd-scaffold-network
+
   # API 服务
   api:
     build:
@@ -49,17 +88,9 @@ services:
     container_name: ddd-scaffold-api
     restart: unless-stopped
     environment:
-      ENV: development
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: go_ddd_scaffold
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      DB_SSLMODE: disable
-      REDIS_ADDR: redis:6379
-      JWT_SECRET: dev-secret-key-not-for-production-use-long-random-string-in-prod
-      SERVER_PORT: 8080
-      SERVER_MODE: debug
+      <<: *app-environment
+      APP_SERVER_PORT: "8080"
+      APP_SERVER_MODE: debug
     ports:
       - "8080:8080"
     depends_on:
@@ -67,6 +98,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     volumes:
       - ..:/app
       - /go/pkg/mod
@@ -76,7 +109,7 @@ services:
         go run ./cmd/api/main.go
       "
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health/live"]
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -92,15 +125,15 @@ services:
     container_name: ddd-scaffold-worker
     restart: unless-stopped
     environment:
-      ENV: development
-      REDIS_ADDR: redis:6379
-      ASYNQ_CONCURRENCY: 10
-      ASYNQ_QUEUES: critical:6,default:3,low:1
+      <<: *app-environment
+      APP_ASYNQ_CONCURRENCY: "10"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     volumes:
       - ..:/app
       - /go/pkg/mod

@@ -7,36 +7,72 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/hibiken/asynq"
-	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/persistence"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
 	"github.com/shenfay/go-ddd-scaffold/internal/listener"
+	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
 )
 
-// eventRegistry 领域事件反序列化注册表
-// 将事件名称映射到对应的空实例构造函数
-var eventRegistry = map[string]func() events.DomainEvent{
-	"user.registered":      func() events.DomainEvent { return &user.UserRegistered{} },
-	"user.logged_in":       func() events.DomainEvent { return &user.UserLoggedIn{} },
-	"user.login_failed":    func() events.DomainEvent { return &user.LoginFailed{} },
-	"user.account_locked":  func() events.DomainEvent { return &user.AccountLocked{} },
-	"user.logged_out":      func() events.DomainEvent { return &user.UserLoggedOut{} },
-	"user.token_refreshed": func() events.DomainEvent { return &user.TokenRefreshed{} },
-	"user.profile_updated": func() events.DomainEvent { return &user.UserProfileUpdated{} },
+// eventBinding 单个领域事件的处理契约：反序列化类型 + 处理链路
+//
+// 把"任务名 → 事件结构体 → handler"三者在同一张表里声明，
+// 避免出现注册了任务却漏登记类型、或把事件绑到错误 handler 这类静默错配。
+type eventBinding struct {
+	name     constants.EventName
+	newEvent func() events.DomainEvent
+	handler  events.Handler
+}
+
+// buildEventBindings 组装事件处理表
+func buildEventBindings(
+	auditLogListener *listener.AuditLogListener,
+	activityLogListener *listener.ActivityLogListener,
+) []eventBinding {
+	return []eventBinding{
+		{constants.EventUserRegistered, func() events.DomainEvent { return &user.UserRegistered{} },
+			activityLogListener.HandleUserRegistered},
+		{constants.EventUserLoggedIn, func() events.DomainEvent { return &user.UserLoggedIn{} },
+			fanOut(auditLogListener.HandleUserLoggedIn, activityLogListener.HandleUserLoggedIn)},
+		{constants.EventUserLoginFailed, func() events.DomainEvent { return &user.LoginFailed{} },
+			auditLogListener.HandleLoginFailed},
+		{constants.EventUserAccountLocked, func() events.DomainEvent { return &user.AccountLocked{} },
+			auditLogListener.HandleAccountLocked},
+		{constants.EventUserLoggedOut, func() events.DomainEvent { return &user.UserLoggedOut{} },
+			activityLogListener.HandleUserLoggedOut},
+		{constants.EventUserTokenRefreshed, func() events.DomainEvent { return &user.TokenRefreshed{} },
+			activityLogListener.HandleTokenRefreshed},
+		{constants.EventUserDeviceSessionsEvicted, func() events.DomainEvent { return &user.DeviceSessionsEvicted{} },
+			auditLogListener.HandleDeviceSessionsEvicted},
+		{constants.EventUserProfileUpdated, func() events.DomainEvent { return &user.UserProfileUpdated{} },
+			auditLogListener.HandleUserProfileUpdated},
+	}
+}
+
+// fanOut 把同一事件依次分发给多个监听器。
+// 任一监听器失败即返回错误，交由 Asynq 按队列策略重试，不静默跳过。
+func fanOut(handlers ...events.Handler) events.Handler {
+	return func(ctx context.Context, evt events.DomainEvent) error {
+		for _, handler := range handlers {
+			if err := handler(ctx, evt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }
 
 func main() {
-	// 1. 加载配置
-	cfg, err := config.Load("development")
+	// 1. 加载配置（环境由 APP_ENV 决定）
+	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
@@ -50,20 +86,23 @@ func main() {
 	logger.Info("Starting Asynq Worker...")
 
 	// 3. 初始化 Redis 客户端和数据库
-	redisClient := redis.NewClient(&redis.Options{
+	// 该客户端仅用于启动探活：任务队列由 asynq 自己持有连接，
+	// 但 Redis 不可用时 worker 跑了也没意义，因此这里 fail-fast
+	redisClient, err := persistence.NewRedis(persistence.RedisConfig{
 		Addr:     cfg.Redis.Addr,
 		Password: cfg.Redis.Password,
 		DB:       cfg.Redis.DB,
 		PoolSize: cfg.Redis.PoolSize,
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := redisClient.Ping(ctx).Err(); err != nil {
+	if err != nil {
 		logger.Error("Failed to connect to Redis: ", err)
 		log.Fatalf("Failed to connect to Redis: %v", err)
 	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("Failed to close Redis client: ", err)
+		}
+	}()
 
 	logger.Info("Redis connection established")
 
@@ -73,6 +112,18 @@ func main() {
 		logger.Error("Failed to connect to database: ", err)
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		logger.Error("Failed to acquire database handle: ", err)
+		log.Fatalf("Failed to acquire database handle: %v", err)
+	}
+	defer func() {
+		if err := sqlDB.Close(); err != nil {
+			logger.Warn("Failed to close database connection: ", err)
+		}
+	}()
+
 	logger.Info("Database connection established")
 
 	// 4. 初始化仓储
@@ -85,17 +136,11 @@ func main() {
 
 	// 6. 注册 Asynq 任务处理器
 	mux := asynq.NewServeMux()
+	for _, binding := range buildEventBindings(auditLogListener, activityLogListener) {
+		mux.HandleFunc(string(binding.name), createEventHandler(binding))
+	}
 
-	// 为每个领域事件注册通用处理器
-	mux.HandleFunc("user.registered", createEventHandler(activityLogListener.HandleUserRegistered))
-	mux.HandleFunc("user.logged_in", createEventHandler(auditLogListener.HandleUserLoggedIn))
-	mux.HandleFunc("user.login_failed", createEventHandler(auditLogListener.HandleLoginFailed))
-	mux.HandleFunc("user.account_locked", createEventHandler(auditLogListener.HandleAccountLocked))
-	mux.HandleFunc("user.logged_out", createEventHandler(activityLogListener.HandleUserLoggedOut))
-	mux.HandleFunc("user.token_refreshed", createEventHandler(activityLogListener.HandleTokenRefreshed))
-	mux.HandleFunc("user.profile_updated", createEventHandler(auditLogListener.HandleUserLoggedIn))
-
-	// 7. 创建 Asynq 服务器
+	// 7. 创建 Asynq 服务器（队列权重由配置下发）
 	srv := asynq.NewServer(
 		asynq.RedisClientOpt{
 			Addr:     cfg.Asynq.Addr,
@@ -103,12 +148,8 @@ func main() {
 			DB:       cfg.Redis.DB,
 		},
 		asynq.Config{
-			Concurrency: cfg.Asynq.Concurrency,
-			Queues: map[string]int{
-				"critical": 6,
-				"default":  3,
-				"low":      1,
-			},
+			Concurrency:    cfg.Asynq.Concurrency,
+			Queues:         cfg.Asynq.Queues,
 			StrictPriority: true,
 		},
 	)
@@ -131,29 +172,22 @@ func main() {
 
 	logger.Info("Shutting down worker...")
 
-	// 10. 优雅关闭
+	// 10. 优雅关闭（先停消费，再释放连接）
 	srv.Shutdown()
 	logger.Info("Worker stopped gracefully")
 }
 
 // createEventHandler 创建 Asynq 任务处理器
-// 使用 registry 反序列化事件载荷，然后调用 listener 处理
-func createEventHandler(handler events.Handler) asynq.HandlerFunc {
+// 按绑定制声明反序列化事件载荷，然后交给监听链处理
+func createEventHandler(binding eventBinding) asynq.HandlerFunc {
 	return func(ctx context.Context, task *asynq.Task) error {
-		eventName := task.Type()
-
-		constructor, ok := eventRegistry[eventName]
-		if !ok {
-			logger.Warn("Unknown event type: ", eventName)
-			return nil
-		}
-
-		evt := constructor()
+		evt := binding.newEvent()
 		if err := json.Unmarshal(task.Payload(), evt); err != nil {
-			logger.Error("Failed to unmarshal event: ", eventName, ", error: ", err)
-			return err
+			logger.Error("Failed to unmarshal event: ", string(binding.name), ", error: ", err)
+			// 载荷损坏无法通过重试恢复，直接丢弃并留痕，避免占用重试额度
+			return asynq.SkipRetry
 		}
 
-		return handler(ctx, evt)
+		return binding.handler(ctx, evt)
 	}
 }

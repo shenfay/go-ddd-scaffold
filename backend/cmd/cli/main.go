@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -14,9 +15,10 @@ import (
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Println("Usage: cli migrate <up|down|force>")
+		fmt.Println("Usage: cli migrate <up|down|status|force>")
 		fmt.Println("  cli migrate up              - Run all pending migrations")
 		fmt.Println("  cli migrate down            - Rollback all migrations (to version 0)")
+		fmt.Println("  cli migrate status          - Show current migration version")
 		fmt.Println("  cli migrate force <version> - Force set migration version")
 		os.Exit(1)
 	}
@@ -29,8 +31,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 加载配置
-	cfg, err := config.Load("development")
+	// 加载配置（环境由 APP_ENV 决定，默认 development）
+	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
@@ -53,16 +55,27 @@ func main() {
 
 	switch action {
 	case "up":
-		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
+		if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 			log.Fatalf("Migration up failed: %v", err)
 		}
 		fmt.Println("✓ Database migrations completed successfully")
 
 	case "down":
-		if err := m.Down(); err != nil && err != migrate.ErrNoChange {
+		if err := m.Down(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
 			log.Fatalf("Migration down failed: %v", err)
 		}
 		fmt.Println("✓ Database rollback completed successfully")
+
+	case "status":
+		version, dirty, err := m.Version()
+		if err != nil {
+			if errors.Is(err, migrate.ErrNilVersion) {
+				fmt.Println("✓ 尚未执行任何迁移（version 0）")
+				return
+			}
+			log.Fatalf("Failed to read migration version: %v", err)
+		}
+		fmt.Printf("✓ 当前版本 %d，dirty=%v\n", version, dirty)
 
 	case "force":
 		if len(os.Args) < 4 {

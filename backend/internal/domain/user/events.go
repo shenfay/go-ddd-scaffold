@@ -4,7 +4,13 @@ import (
 	"time"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
+	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
+
+// 事件构造器是领域事件的唯一创建入口：应用层一律调用 New*Event，
+// 不要就地拼结构体字面量。两条路径并存时，新增字段极易只补一边，
+// 静默产出字段不全的事件（载荷会落进 audit_logs/activity_logs）。
+// 时间戳统一取 utils.Now() 而非 time.Now()，与实体保持一致以支持时钟注入。
 
 // 编译期断言：所有领域事件实现 events.DomainEvent 接口
 var (
@@ -14,7 +20,16 @@ var (
 	_ events.DomainEvent = (*AccountLocked)(nil)
 	_ events.DomainEvent = (*UserLoggedOut)(nil)
 	_ events.DomainEvent = (*TokenRefreshed)(nil)
+	_ events.DomainEvent = (*DeviceSessionsEvicted)(nil)
 	_ events.DomainEvent = (*UserProfileUpdated)(nil)
+)
+
+// 登录失败原因：只写入审计链路，不返回给客户端（避免账号存在性枚举）
+const (
+	// LoginFailedReasonInvalidCredentials 邮箱存在但密码错误
+	LoginFailedReasonInvalidCredentials = "invalid_credentials"
+	// LoginFailedReasonAccountLocked 锁定期间尝试登录
+	LoginFailedReasonAccountLocked = "account_locked"
 )
 
 // UserRegistered 用户注册领域事件
@@ -29,7 +44,7 @@ func NewUserRegisteredEvent(userID, email string) *UserRegistered {
 	return &UserRegistered{
 		UserID:    userID,
 		Email:     email,
-		Timestamp: time.Now(),
+		Timestamp: utils.Now(),
 	}
 }
 
@@ -63,7 +78,7 @@ func NewUserLoggedInEvent(userID, email, ip, userAgent, device string) *UserLogg
 		IP:        ip,
 		UserAgent: userAgent,
 		Device:    device,
-		Timestamp: time.Now(),
+		Timestamp: utils.Now(),
 	}
 }
 
@@ -88,7 +103,7 @@ func NewLoginFailedEvent(userID, email, ip, reason string) *LoginFailed {
 		Email:     email,
 		IP:        ip,
 		Reason:    reason,
-		Timestamp: time.Now(),
+		Timestamp: utils.Now(),
 	}
 }
 
@@ -101,19 +116,21 @@ func (e *LoginFailed) GetType() string         { return "user.login_failed" }
 type AccountLocked struct {
 	UserID         string    `json:"user_id"`
 	Email          string    `json:"email"`
+	IP             string    `json:"ip"`
 	FailedAttempts int       `json:"failed_attempts"`
 	LockedUntil    time.Time `json:"locked_until"`
 	Timestamp      time.Time `json:"timestamp"`
 }
 
 // NewAccountLockedEvent 创建账户锁定事件
-func NewAccountLockedEvent(userID, email string, failedAttempts int, lockedUntil time.Time) *AccountLocked {
+func NewAccountLockedEvent(userID, email, ip string, failedAttempts int, lockedUntil time.Time) *AccountLocked {
 	return &AccountLocked{
 		UserID:         userID,
 		Email:          email,
+		IP:             ip,
 		FailedAttempts: failedAttempts,
 		LockedUntil:    lockedUntil,
-		Timestamp:      time.Now(),
+		Timestamp:      utils.Now(),
 	}
 }
 
@@ -134,7 +151,7 @@ func NewUserLoggedOutEvent(userID, email string) *UserLoggedOut {
 	return &UserLoggedOut{
 		UserID:    userID,
 		Email:     email,
-		Timestamp: time.Now(),
+		Timestamp: utils.Now(),
 	}
 }
 
@@ -144,20 +161,24 @@ func (e *UserLoggedOut) GetPayload() interface{} { return e }
 func (e *UserLoggedOut) GetType() string         { return "user.logged_out" }
 
 // TokenRefreshed Token刷新事件
+//
+// 事件会被桥接到集成队列并落库（audit_logs / activity_logs），
+// 因此绝不能携带令牌明文：一旦入库即等同于凭据泄露。
+// 这里只保留可用于安全审计的非敏感维度。
 type TokenRefreshed struct {
 	UserID    string    `json:"user_id"`
-	OldToken  string    `json:"old_token"`
-	NewToken  string    `json:"new_token"`
+	IP        string    `json:"ip"`
+	Device    string    `json:"device"`
 	Timestamp time.Time `json:"timestamp"`
 }
 
 // NewTokenRefreshedEvent 创建Token刷新事件
-func NewTokenRefreshedEvent(userID, oldToken, newToken string) *TokenRefreshed {
+func NewTokenRefreshedEvent(userID, ip, device string) *TokenRefreshed {
 	return &TokenRefreshed{
 		UserID:    userID,
-		OldToken:  oldToken,
-		NewToken:  newToken,
-		Timestamp: time.Now(),
+		IP:        ip,
+		Device:    device,
+		Timestamp: utils.Now(),
 	}
 }
 
@@ -165,6 +186,46 @@ func (e *TokenRefreshed) EventName() string       { return "user.token_refreshed
 func (e *TokenRefreshed) OccurredAt() time.Time   { return e.Timestamp }
 func (e *TokenRefreshed) GetPayload() interface{} { return e }
 func (e *TokenRefreshed) GetType() string         { return "user.token_refreshed" }
+
+// DeviceSessionsEvicted 并发会话超出上限、旧设备被强制下线的领域事件。
+//
+// 挤占对用户表现为“突然掉线”，属于必须留痕的安全信号：
+// 没有它，只有运维日志能看到，用户与安全审计都无从感知。
+// 载荷只带会话 ID（非凭证）与新设备的访问维度，
+// 被淘汰设备的刷新令牌绝不进入事件，一旦入库即等同于凭据泄露。
+type DeviceSessionsEvicted struct {
+	UserID            string    `json:"user_id"`
+	Email             string    `json:"email"`
+	IP                string    `json:"ip"`
+	UserAgent         string    `json:"user_agent"`
+	Device            string    `json:"device"`
+	RevokedSessionIDs []string  `json:"revoked_session_ids"`
+	Timestamp         time.Time `json:"timestamp"`
+}
+
+// NewDeviceSessionsEvictedEvent 创建会话超限驱逐事件；无被驱逐会话时返回 nil，调用方无需判空
+func NewDeviceSessionsEvictedEvent(
+	userID, email, ip, userAgent, device string,
+	revokedSessionIDs []string,
+) *DeviceSessionsEvicted {
+	if len(revokedSessionIDs) == 0 {
+		return nil
+	}
+	return &DeviceSessionsEvicted{
+		UserID:            userID,
+		Email:             email,
+		IP:                ip,
+		UserAgent:         userAgent,
+		Device:            device,
+		RevokedSessionIDs: revokedSessionIDs,
+		Timestamp:         utils.Now(),
+	}
+}
+
+func (e *DeviceSessionsEvicted) EventName() string       { return "user.device_sessions_evicted" }
+func (e *DeviceSessionsEvicted) OccurredAt() time.Time   { return e.Timestamp }
+func (e *DeviceSessionsEvicted) GetPayload() interface{} { return e }
+func (e *DeviceSessionsEvicted) GetType() string         { return "user.device_sessions_evicted" }
 
 // UserProfileUpdated 用户资料更新事件
 type UserProfileUpdated struct {
@@ -178,7 +239,7 @@ func NewUserProfileUpdatedEvent(userID, email string) *UserProfileUpdated {
 	return &UserProfileUpdated{
 		UserID:    userID,
 		Email:     email,
-		Timestamp: time.Now(),
+		Timestamp: utils.Now(),
 	}
 }
 

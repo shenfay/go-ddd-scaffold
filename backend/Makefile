@@ -1,6 +1,7 @@
 # Enterprise DDD Monolith Template Makefile
 
-.PHONY: help clean build build-worker test run setup install-deps
+.PHONY: help clean build build-worker test run setup install-deps \
+        migrate-up migrate-down migrate-status gen-secret
 
 # Variables
 APP_NAME = go-ddd-scaffold
@@ -34,6 +35,8 @@ help:
 	@echo "  make migrate down        - Rollback database migrations"
 	@echo "  make db-status           - Show migration status"
 	@echo ""
+	@echo "Security:"
+	@echo "  make gen-secret          - Print a random key for APP_JWT_SECRET (make setup writes it into configs/.env)"
 	@echo "Testing:"
 	@echo "  make test                - Run all tests"
 	@echo "  make test-short          - Run short tests (skip integration)"
@@ -70,6 +73,14 @@ setup:
 	go mod tidy
 	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
 	go install github.com/vektra/mockery/v2@latest
+	@if [ ! -f configs/.env ]; then \
+		cp configs/.env.example configs/.env; \
+		sed -i.bak "s|^APP_JWT_SECRET=.*|APP_JWT_SECRET=$$(openssl rand -base64 48)|" configs/.env; \
+		rm -f configs/.env.bak; \
+		echo "✓ 已生成 configs/.env 并写入随机 APP_JWT_SECRET"; \
+	else \
+		echo "ℹ configs/.env 已存在，保持不动"; \
+	fi
 	@echo "Development environment ready!"
 
 # ==============================================================================
@@ -227,6 +238,24 @@ migrate:
 # Prevent Make from treating up/down as targets
 up down:
 	@:
+
+# 独立迁移目标：供 scripts/database/migrate.sh 回退调用
+migrate-up:
+	@echo "Running database migrations..."
+	@go run ./cmd/cli migrate up
+
+migrate-down:
+	@echo "Rolling back database migrations..."
+	@go run ./cmd/cli migrate down
+
+migrate-status:
+	@echo "Migration status..."
+	@go run ./cmd/cli migrate status
+
+# 打印一个随机密钥：本地跑取 backend/configs/.env，docker compose 读仓库根的 .env
+# （compose 的变量插值只看它自己那份 .env，不会读 backend/configs/.env）
+gen-secret:
+	@openssl rand -base64 48
 
 # Swagger documentation
 swagger:

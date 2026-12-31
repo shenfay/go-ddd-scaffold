@@ -1,16 +1,25 @@
+# 开发环境配置
+# 本文件不包含任何真实密钥；敏感项一律通过环境变量注入（前缀 APP_，见 configs/.env.example）
+
 server:
   port: 8080
-  mode: debug  # debug, release, test
+  mode: debug # debug / release / test
   read_timeout: 30s
   write_timeout: 30s
   idle_timeout: 60s
+  shutdown_timeout: 10s
+  # 可信反向代理（IP 或 CIDR）；本地直连保持为空，否则 X-Forwarded-For 可被伪造以绕过限流
+  # 部署在 Nginx/网关后时示例：["127.0.0.1", "10.0.0.0/8"]
+  trusted_proxies: []
+  # 单个请求体上限（字节），默认 1MiB
+  max_body_size: 1048576
 
 database:
   host: localhost
   port: 5432
-  name: ddd_scaffold
-  user: shenfay
-  password: postgres
+  name: go_ddd_scaffold
+  user: postgres
+  password: postgres # 与 docker-compose 中的 POSTGRES_PASSWORD 保持一致
   ssl_mode: disable
   max_open_conns: 25
   max_idle_conns: 5
@@ -23,9 +32,11 @@ redis:
   pool_size: 10
 
 jwt:
-  secret: smLuhX79IBihMgtVucmefmdP8Gt8hshA  # 请根据实际情况修改
-  access_expire: 30m
-  refresh_expire: 168h  # 7 天
+  # 密钥不入库：启动前执行 `make gen-secret` 并写入 configs/.env 的 APP_JWT_SECRET
+  secret: ""
+  # 访问令牌还等于“撤销设备/全端下线后的最大生效延迟”，无状态校验下不宜再长
+  access_expire: 15m
+  refresh_expire: 168h # 7 天
   issuer: go-ddd-scaffold
 
 asynq:
@@ -38,39 +49,58 @@ asynq:
 
 logger:
   level: debug
-  format: console  # json, console
-  output_path: backend/logs/app.log  # 日志文件路径
+  format: console # json / console
+  output_path: stdout # stdout 或具体文件路径
 
-# CORS 配置
+# CORS：生产环境必须给出明确来源，禁止 "*" + allow_credentials 组合
 cors:
   allowed_origins: ["http://localhost:3000", "http://localhost:8080"]
   allowed_methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
-  allowed_headers: ["Authorization", "Content-Type", "X-Requested-With"]
-  allow_credentials: true
+  allowed_headers: ["Authorization", "Content-Type", "X-Requested-With", "X-Trace-Id"]
+  allow_credentials: false
   max_age: 3600
 
-# 速率限制配置
+# 速率限制：rate 为每分钟请求数，burst 为突发容量
 rate_limit:
   enabled: true
   general:
-    rate: 60        # 每分钟 60 次
-    burst: 100      # 突发 100 次
+    rate: 60
+    burst: 100
   login:
-    rate: 5         # 每分钟 5 次
-    burst: 10       # 突发 10 次
+    rate: 5
+    burst: 10
   register:
-    rate: 10        # 每分钟 10 次
-    burst: 20       # 突发 20 次
+    rate: 10
+    burst: 20
+  cleanup:
+    interval: 1m
+    idle_expiry: 3m
 
-# 认证配置
+# 认证策略
 auth:
-  max_devices_per_user: 5           # 每个用户最多登录设备数
-  auto_revoke_oldest: false         # 是否自动踢出最旧设备
-  email_verification_expire: 24h    # 邮箱验证 token 过期时间
-  password_reset_expire: 1h         # 密码重置 token 过期时间
+  max_devices_per_user: 5
+  # 达到上限时踢掉最旧会话：true 才让上面的上限真正生效，
+  # 并会发布 user.device_sessions_evicted 事件进审计；false 仅告警不挤占
+  auto_revoke_oldest: true
+  # 会话存活强校验：true 时每个受保护请求多一次 Redis 读，退出/踢下线/超限淘汰即刻生效；
+  # 代价是 Redis 成为鉴权硬依赖（它的抖动会放大成整站认证失败），模板默认关闭
+  enforce_session_alive: false
+  email_verification_expire: 24h
+  password_reset_expire: 1h
+  max_failed_attempts: 5
+  lockout_duration: 15m
 
-# 邮件配置
+# 邮件：模板默认 log（仅打印投递结果），下游接 SMTP 时改 provider
 email:
+  provider: log
   from: noreply@example.com
-  verification_url_template: "http://localhost:3000/verify-email?token=%s&user_id=%s"
-  password_reset_url_template: "http://localhost:3000/reset-password?token=%s&user_id=%s"
+  from_name: Go DDD Scaffold
+  verification_url_template: "http://localhost:3000/verify-email?token=%s"
+  password_reset_url_template: "http://localhost:3000/reset-password?token=%s"
+  smtp:
+    host: localhost
+    port: 1025
+    username: ""
+    password: ""
+    use_tls: false
+    timeout: 10s

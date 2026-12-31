@@ -1,0 +1,191 @@
+package config
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
+)
+
+// validSecret 满足 MinSecretLength 且不含占位特征的测试密钥
+const validSecret = "unit-test-key-0123456789abcdef0123456789abcdef"
+
+// chdirToBackend 切换到 backend 目录，使相对路径 configs/*.yaml 可解析
+func chdirToBackend(t *testing.T) {
+	t.Helper()
+	root, err := filepath.Abs("../../..")
+	require.NoError(t, err)
+	t.Chdir(root)
+}
+
+func TestLoadWithEnvDevelopment(t *testing.T) {
+	chdirToBackend(t)
+	t.Setenv("APP_JWT_SECRET", validSecret)
+
+	cfg, err := LoadWithEnv("development")
+	require.NoError(t, err)
+
+	assert.Equal(t, "development", cfg.Env)
+	assert.Equal(t, 8080, cfg.Server.Port)
+	assert.Equal(t, "debug", cfg.Server.Mode)
+	assert.Equal(t, validSecret, cfg.JWT.Secret)
+	assert.Equal(t, 15*time.Minute, cfg.JWT.AccessExpire)
+	assert.Equal(t, 5, cfg.Auth.MaxFailedAttempts)
+	// 默认让并发会话上限真正生效，而不是只记一条告警
+	assert.True(t, cfg.Auth.AutoRevokeOldest)
+	// 默认不在每个请求上查会话，鉴权不依赖 Redis 可用性
+	assert.False(t, cfg.Auth.EnforceSessionAlive)
+	assert.Equal(t, "log", cfg.Email.Provider)
+	assert.True(t, cfg.RateLimit.Enabled)
+	// 之前完全未被读取的 cors 段，现在应正确解析
+	assert.Equal(t, []string{"http://localhost:3000", "http://localhost:8080"}, cfg.CORS.AllowedOrigins)
+	assert.Equal(t, 60, cfg.RateLimit.General.Rate)
+	assert.Equal(t, map[string]int{"critical": 6, "default": 3, "low": 1}, cfg.Asynq.Queues)
+}
+
+func TestLoadWithEnvOverrides(t *testing.T) {
+	chdirToBackend(t)
+	t.Setenv("APP_JWT_SECRET", validSecret)
+	t.Setenv("APP_SERVER_PORT", "9999")
+	t.Setenv("APP_SERVER_MODE", "test")
+	t.Setenv("APP_DATABASE_HOST", "db.internal")
+	t.Setenv("APP_DATABASE_PORT", "6432")
+	t.Setenv("APP_CORS_ALLOWED_ORIGINS", "https://a.example.com,https://b.example.com")
+	t.Setenv("APP_RATE_LIMIT_ENABLED", "false")
+	t.Setenv("APP_AUTH_MAX_DEVICES_PER_USER", "8")
+	t.Setenv("APP_AUTH_ENFORCE_SESSION_ALIVE", "true")
+
+	cfg, err := LoadWithEnv("development")
+	require.NoError(t, err)
+
+	assert.Equal(t, 9999, cfg.Server.Port)
+	assert.Equal(t, "test", cfg.Server.Mode)
+	assert.Equal(t, "db.internal", cfg.Database.Host)
+	assert.Equal(t, 6432, cfg.Database.Port)
+	assert.Equal(t, []string{"https://a.example.com", "https://b.example.com"}, cfg.CORS.AllowedOrigins)
+	assert.False(t, cfg.RateLimit.Enabled)
+	assert.Equal(t, 8, cfg.Auth.MaxDevicesPerUser)
+	assert.True(t, cfg.Auth.EnforceSessionAlive)
+}
+
+func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
+	chdirToBackend(t)
+	t.Setenv("APP_JWT_SECRET", validSecret)
+
+	cfg, err := LoadWithEnv("nonexistent-env")
+	require.NoError(t, err)
+	assert.Equal(t, 8080, cfg.Server.Port)
+	assert.Equal(t, "go_ddd_scaffold", cfg.Database.Name)
+	// 配置文件缺失时走 viper 默认：访问令牌 15 分钟（即撤销的最大生效延迟窗口）
+	assert.Equal(t, 15*time.Minute, cfg.JWT.AccessExpire)
+	assert.False(t, cfg.Auth.EnforceSessionAlive)
+	// 锁定阈值与领域默认值同源：否则“配置写一套、实体兜底一套”会静默分叉
+	assert.Equal(t, user.DefaultMaxFailedAttempts, cfg.Auth.MaxFailedAttempts)
+	assert.Equal(t, user.DefaultLockoutDuration, cfg.Auth.LockoutDuration)
+}
+
+// TestLoadIsRepeatable viper 是全局单例，LoadWithEnv 必须自己清场。
+//
+// 不清就会把上一次加载的配置文件内容残留给下一次：读一个不存在的环境时，
+// 本应只拿到内置默认值，实际却拿到了前一份配置，误导排查也误导测试。
+func TestLoadIsRepeatable(t *testing.T) {
+	chdirToBackend(t)
+	t.Setenv("APP_JWT_SECRET", validSecret)
+
+	_, err := LoadWithEnv("development")
+	require.NoError(t, err)
+
+	second, err := LoadWithEnv("nonexistent-env")
+	require.NoError(t, err)
+	// development.yaml 写的是 debug，默认值才是 info
+	assert.Equal(t, "info", second.Logger.Level, "第二次加载不得继承上一份配置")
+}
+
+func TestValidate(t *testing.T) {
+	t.Run("缺失密钥时拒绝启动", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", "")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "jwt.secret")
+		assert.Contains(t, err.Error(), "make gen-secret")
+	})
+
+	t.Run("过短密钥被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", "short")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "至少")
+	})
+
+	t.Run("占位密钥被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", "your-jwt-secret-key-change-in-production-123456")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "占位值")
+	})
+
+	t.Run("通配来源叠加凭据被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_CORS_ALLOWED_ORIGINS", "*")
+		t.Setenv("APP_CORS_ALLOW_CREDENTIALS", "true")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "allow_credentials")
+	})
+
+	t.Run("未知运行模式被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_SERVER_MODE", "prod")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "server.mode")
+	})
+
+	t.Run("release 模式禁止关闭 TLS 与通配来源", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_SERVER_MODE", "release")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ssl_mode")
+	})
+
+	t.Run("邮件 provider 非法被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_EMAIL_PROVIDER", "sendgrid")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "email.provider")
+	})
+
+	// 等值配置在 infra/auth.Config.Validate 里是非法的，配置层必须同口径拦住，
+	// 否则要拖到装配阶段才以 log.Fatalf 形式崩溃
+	t.Run("刷新令牌不长于访问令牌被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_JWT_ACCESS_EXPIRE", "1h")
+		t.Setenv("APP_JWT_REFRESH_EXPIRE", "1h")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "jwt.refresh_expire")
+	})
+
+	t.Run("并发会话上限越界被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_AUTH_MAX_DEVICES_PER_USER", "0")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auth.max_devices_per_user")
+	})
+}

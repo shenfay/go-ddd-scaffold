@@ -79,7 +79,8 @@ definitions:
         type: string
       is_current:
         type: boolean
-      token_id:
+      session_id:
+        description: SessionID 会话标识，用于踢下线；与刷新令牌不同值，不会泄露凭证
         type: string
       user_agent:
         type: string
@@ -155,14 +156,16 @@ paths:
             $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
       security:
       - BearerAuth: []
+      summary: List active devices
       tags:
       - Authentication
-  /auth/devices/{token}:
+  /auth/devices/{id}:
     delete:
+      description: 撤销目标会话与其刷新令牌，访问令牌的残留窗口同 /auth/logout。
       parameters:
-      - description: Device token
+      - description: Session ID returned by GET /auth/devices
         in: path
-        name: token
+        name: id
         required: true
         type: string
       produces:
@@ -179,6 +182,10 @@ paths:
             $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
         "401":
           description: Unauthorized
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "404":
+          description: Device not found
           schema:
             $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
       security:
@@ -232,14 +239,16 @@ paths:
     post:
       consumes:
       - application/json
+      description: |-
+        只撤销当前设备的会话与刷新令牌；已签发的访问令牌在 jwt.access_expire 内仍可用，
+        需要即刻失效请开启 auth.enforce_session_alive。
       produces:
       - application/json
       responses:
         "200":
-          description: OK
+          description: 退出成功
           schema:
-            additionalProperties: true
-            type: object
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
         "401":
           description: Unauthorized
           schema:
@@ -251,6 +260,7 @@ paths:
       - Authentication
   /auth/logout-all:
     post:
+      description: 全端下线：删掉该用户全部会话与刷新令牌，账号疑似被盗时的自助止血入口。
       produces:
       - application/json
       responses:
@@ -410,6 +420,10 @@ paths:
             $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.UserResponse'
         "401":
           description: Unauthorized
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
         "404":

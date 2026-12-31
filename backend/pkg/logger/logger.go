@@ -76,6 +76,27 @@ func Error(args ...interface{}) {
 	}
 }
 
+// Infow 输出结构化信息日志（字段成对传入：key, value, key, value...）
+func Infow(msg string, keysAndValues ...interface{}) {
+	if Logger != nil {
+		Logger.Infow(msg, keysAndValues...)
+	}
+}
+
+// Warnw 输出结构化警告日志
+func Warnw(msg string, keysAndValues ...interface{}) {
+	if Logger != nil {
+		Logger.Warnw(msg, keysAndValues...)
+	}
+}
+
+// Errorw 输出结构化错误日志
+func Errorw(msg string, keysAndValues ...interface{}) {
+	if Logger != nil {
+		Logger.Errorw(msg, keysAndValues...)
+	}
+}
+
 // Sync 刷新日志缓冲区到磁盘
 func Sync() error {
 	if Logger != nil {

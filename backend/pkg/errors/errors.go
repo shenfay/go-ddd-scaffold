@@ -2,6 +2,7 @@ package errors
 
 import (
 	"fmt"
+	"net/http"
 )
 
 // AppError 应用层标准错误结构（所有领域共享）
@@ -52,4 +53,13 @@ func NewAppError(code string, message string, httpStatus int) *AppError {
 		Message:    message,
 		HTTPStatus: httpStatus,
 	}
+}
+
+// NewInternalError 构造内部错误：对外固定文案，真实原因只进日志
+func NewInternalError(err error) *AppError {
+	return NewAppError(
+		ErrCodeSystemInternal,
+		"Internal server error",
+		http.StatusInternalServerError,
+	).WithError(err)
 }

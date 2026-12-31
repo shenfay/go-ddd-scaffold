@@ -47,7 +47,9 @@ const (
 	EventUserAccountLocked  EventName = "user.account_locked"
 	EventUserLoggedOut      EventName = "user.logged_out"
 	EventUserTokenRefreshed EventName = "user.token_refreshed"
-	EventUserProfileUpdated EventName = "user.profile_updated"
+	// EventUserDeviceSessionsEvicted 并发会话超限、旧设备被强制下线
+	EventUserDeviceSessionsEvicted EventName = "user.device_sessions_evicted"
+	EventUserProfileUpdated        EventName = "user.profile_updated"
 )
 
 // Asynq 任务类型

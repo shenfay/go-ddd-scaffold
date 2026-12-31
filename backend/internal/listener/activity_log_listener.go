@@ -10,7 +10,7 @@ import (
 )
 
 // ActivityLogListener 活动日志事件监听器
-// 直接注入 Repository，将领域事件同步写入活动日志表
+// 订阅用户可感知的操作轨迹，写入活动日志表供"最近活动"查询
 type ActivityLogListener struct {
 	repo repository.ActivityLogRepository
 }
@@ -22,21 +22,29 @@ func NewActivityLogListener(repo repository.ActivityLogRepository) *ActivityLogL
 
 // HandleUserRegistered 处理用户注册事件
 func (l *ActivityLogListener) HandleUserRegistered(ctx context.Context, evt events.DomainEvent) error {
-	e := evt.(*user.UserRegistered)
+	e, err := asEvent[*user.UserRegistered](evt)
+	if err != nil {
+		return err
+	}
+
 	return l.repo.Create(ctx, &repository.ActivityLog{
 		UserID: e.UserID,
 		Action: e.EventName(),
 		Metadata: map[string]interface{}{
 			"email":     e.Email,
-			"timestamp": e.Timestamp,
+			"timestamp": utils.FormatRFC3339(e.Timestamp),
 		},
 	})
 }
 
 // HandleUserLoggedIn 处理用户登录事件
 func (l *ActivityLogListener) HandleUserLoggedIn(ctx context.Context, evt events.DomainEvent) error {
-	e := evt.(*user.UserLoggedIn)
+	e, err := asEvent[*user.UserLoggedIn](evt)
+	if err != nil {
+		return err
+	}
 	uaInfo := utils.ParseUserAgent(e.UserAgent)
+
 	return l.repo.Create(ctx, &repository.ActivityLog{
 		UserID: e.UserID,
 		Action: e.EventName(),
@@ -47,34 +55,43 @@ func (l *ActivityLogListener) HandleUserLoggedIn(ctx context.Context, evt events
 			"device":     uaInfo.Device,
 			"browser":    uaInfo.Browser,
 			"os":         uaInfo.OS,
-			"timestamp":  e.Timestamp,
+			"timestamp":  utils.FormatRFC3339(e.Timestamp),
 		},
 	})
 }
 
 // HandleUserLoggedOut 处理用户登出事件
 func (l *ActivityLogListener) HandleUserLoggedOut(ctx context.Context, evt events.DomainEvent) error {
-	e := evt.(*user.UserLoggedOut)
+	e, err := asEvent[*user.UserLoggedOut](evt)
+	if err != nil {
+		return err
+	}
+
 	return l.repo.Create(ctx, &repository.ActivityLog{
 		UserID: e.UserID,
 		Action: e.EventName(),
 		Metadata: map[string]interface{}{
 			"email":     e.Email,
-			"timestamp": e.Timestamp,
+			"timestamp": utils.FormatRFC3339(e.Timestamp),
 		},
 	})
 }
 
 // HandleTokenRefreshed 处理Token刷新事件
+//
+// 元数据只记录会话维度（IP/设备），不记录令牌明文。
 func (l *ActivityLogListener) HandleTokenRefreshed(ctx context.Context, evt events.DomainEvent) error {
-	e := evt.(*user.TokenRefreshed)
+	e, err := asEvent[*user.TokenRefreshed](evt)
+	if err != nil {
+		return err
+	}
 	return l.repo.Create(ctx, &repository.ActivityLog{
 		UserID: e.UserID,
 		Action: e.EventName(),
 		Metadata: map[string]interface{}{
-			"old_token": e.OldToken,
-			"new_token": e.NewToken,
-			"timestamp": e.Timestamp,
+			"ip":        e.IP,
+			"device":    e.Device,
+			"timestamp": utils.FormatRFC3339(e.Timestamp),
 		},
 	})
 }

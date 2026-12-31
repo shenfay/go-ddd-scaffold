@@ -17,15 +17,17 @@ import (
 
 // UserPO 用户持久化对象
 type UserPO struct {
-	ID             string    `gorm:"primaryKey;type:varchar(50)" json:"id"`
-	Email          string    `gorm:"uniqueIndex;type:varchar(255);not null" json:"email"`
-	Password       string    `gorm:"type:varchar(255);not null" json:"-"`
-	EmailVerified  bool      `gorm:"default:false" json:"email_verified"`
-	Locked         bool      `gorm:"default:false" json:"locked"`
-	FailedAttempts int       `gorm:"default:0" json:"failed_attempts"`
-	LastLoginAt    *TimeNull `json:"last_login_at"`
-	CreatedAt      TimeNull  `json:"created_at"`
-	UpdatedAt      TimeNull  `json:"updated_at"`
+	ID            string `gorm:"primaryKey;type:varchar(50)" json:"id"`
+	Email         string `gorm:"uniqueIndex;type:varchar(255);not null" json:"email"`
+	Password      string `gorm:"type:varchar(255);not null" json:"-"`
+	EmailVerified bool   `gorm:"default:false" json:"email_verified"`
+	Locked        bool   `gorm:"default:false" json:"locked"`
+	// LockedUntil 临时锁定到期时间；为空表示未处于自动锁定中
+	LockedUntil    *time.Time `gorm:"type:timestamptz" json:"locked_until"`
+	FailedAttempts int        `gorm:"default:0" json:"failed_attempts"`
+	LastLoginAt    *TimeNull  `json:"last_login_at"`
+	CreatedAt      TimeNull   `json:"created_at"`
+	UpdatedAt      TimeNull   `json:"updated_at"`
 }
 
 // TableName 指定表名为 users
@@ -122,6 +124,7 @@ func (po *UserPO) ToDomain() *user.User {
 		Password:       po.Password,
 		EmailVerified:  po.EmailVerified,
 		Locked:         po.Locked,
+		LockedUntil:    po.LockedUntil,
 		FailedAttempts: po.FailedAttempts,
 		CreatedAt:      createdAt,
 		UpdatedAt:      updatedAt,
@@ -142,6 +145,7 @@ func ToPO(u *user.User) *UserPO {
 		Password:       u.Password,
 		EmailVerified:  u.EmailVerified,
 		Locked:         u.Locked,
+		LockedUntil:    u.LockedUntil,
 		FailedAttempts: u.FailedAttempts,
 		CreatedAt:      TimeNull{Time: u.CreatedAt, Valid: true},
 		UpdatedAt:      TimeNull{Time: u.UpdatedAt, Valid: true},

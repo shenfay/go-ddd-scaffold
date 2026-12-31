@@ -27,7 +27,9 @@ func NewBridge(client *asynq.Client) *DomainToIntegrationBridge {
 			constants.EventUserAccountLocked:  constants.QueueCritical,
 			constants.EventUserLoggedOut:      constants.QueueDefault,
 			constants.EventUserTokenRefreshed: constants.QueueDefault,
-			constants.EventUserProfileUpdated: constants.QueueDefault,
+			// 会话被挤占属于安全信号，与登录失败/锁定同级走高优先队列（5 次重试）
+			constants.EventUserDeviceSessionsEvicted: constants.QueueCritical,
+			constants.EventUserProfileUpdated:        constants.QueueDefault,
 		},
 	}
 }

@@ -4,9 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/shenfay/go-ddd-scaffold/internal/app/appevent"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
-	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
+	userErr "github.com/shenfay/go-ddd-scaffold/pkg/errors/user"
 )
 
 // CreateUserCommand 创建用户命令
@@ -48,31 +49,26 @@ func NewService(userRepo user.UserRepository, eventBus events.Bus) *Service {
 
 // CreateUser 创建用户
 func (s *Service) CreateUser(ctx context.Context, cmd CreateUserCommand) (*UserDTO, error) {
-	// 1. 创建领域实体
+	// 1. 创建领域实体（邮箱在此规范化）
 	u, err := user.NewUser(cmd.Email, cmd.Password)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. 持久化
+	// 2. 以规范化后的邮箱查重
+	if s.userRepo.ExistsByEmail(ctx, u.Email) {
+		return nil, userErr.ErrEmailAlreadyExists
+	}
+
+	// 3. 持久化
 	if err := s.userRepo.Save(ctx, u); err != nil {
 		return nil, err
 	}
 
-	// 3. 发布领域事件
-	if s.eventBus != nil {
-		evt := &user.UserRegistered{
-			UserID:    u.ID,
-			Email:     u.Email,
-			Timestamp: utils.Now(),
-		}
-		if err := s.eventBus.Publish(ctx, evt); err != nil {
-			// 事件发布失败不影响主流程
-			// TODO: 记录警告日志
-		}
-	}
+	// 4. 发布领域事件（旁路投递，失败不阻断主流程）
+	appevent.TryPublish(ctx, s.eventBus, user.NewUserRegisteredEvent(u.ID, u.Email))
 
-	// 4. 返回DTO
+	// 5. 返回 DTO
 	return toUserDTO(u), nil
 }
 
@@ -94,27 +90,23 @@ func (s *Service) UpdateProfile(ctx context.Context, cmd UpdateProfileCommand) (
 		return nil, err
 	}
 
-	// 2. 更新资料
+	// 2. 换绑邮箱前先查占用，避免直接撞上唯一索引后返回 500
+	if cmd.Email != u.Email && s.userRepo.ExistsByEmail(ctx, cmd.Email) {
+		return nil, userErr.ErrEmailAlreadyExists
+	}
+
+	// 3. 更新资料
 	if err := u.UpdateEmail(cmd.Email); err != nil {
 		return nil, err
 	}
 
-	// 3. 持久化
+	// 4. 持久化
 	if err := s.userRepo.Save(ctx, u); err != nil {
 		return nil, err
 	}
 
-	// 4. 发布领域事件
-	if s.eventBus != nil {
-		evt := &user.UserProfileUpdated{
-			UserID:    u.ID,
-			Email:     u.Email,
-			Timestamp: utils.Now(),
-		}
-		if err := s.eventBus.Publish(ctx, evt); err != nil {
-			// 事件发布失败不影响主流程
-		}
-	}
+	// 5. 发布领域事件（旁路投递，失败不阻断主流程）
+	appevent.TryPublish(ctx, s.eventBus, user.NewUserProfileUpdatedEvent(u.ID, u.Email))
 
 	return toUserDTO(u), nil
 }

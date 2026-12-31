@@ -1,11 +1,16 @@
 package middleware
 
 import (
+	"net/http"
+	"strconv"
+	"strings"
+
 	"github.com/gin-gonic/gin"
-	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
 
-// CORSConfig CORS 配置
+// CORSConfig CORS 配置。
+//
+// 由装配层从 configs/{env}.yaml 的 cors 段构建，禁止在代码里写死来源列表。
 type CORSConfig struct {
 	AllowedOrigins   []string
 	AllowedMethods   []string
@@ -14,77 +19,91 @@ type CORSConfig struct {
 	MaxAge           int
 }
 
-// DefaultCORSConfig 默认 CORS 配置
-func DefaultCORSConfig() CORSConfig {
-	return CORSConfig{
-		AllowedOrigins:   []string{"*"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Authorization", "Content-Type", "X-Requested-With"},
-		AllowCredentials: true,
-		MaxAge:           3600,
+// AllowAllOrigins 通配来源标记
+const AllowAllOrigins = "*"
+
+// normalize 去除来源尾部斜杠并小写，避免配置书写差异导致匹配失败
+func normalize(origin string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/"))
+}
+
+// allowsAll 是否配置了通配来源
+func (c CORSConfig) allowsAll() bool {
+	for _, o := range c.AllowedOrigins {
+		if normalize(o) == AllowAllOrigins {
+			return true
+		}
 	}
+	return false
+}
+
+// isAllowedOrigin 精确匹配白名单；通配仅在未开启凭据时生效
+func (c CORSConfig) isAllowedOrigin(origin string) bool {
+	target := normalize(origin)
+	for _, o := range c.AllowedOrigins {
+		allowed := normalize(o)
+		if allowed == AllowAllOrigins {
+			// "*" + 凭据 是浏览器明确禁止的组合，不作为通配命中
+			continue
+		}
+		if allowed == target {
+			return true
+		}
+	}
+	return false
 }
 
 // CORSMiddleware CORS 中间件
+//
+// 关键约束：
+//   - 不回显任意 Origin，只在白名单命中时写具体来源，或写 "*"
+//   - 始终附加 Vary: Origin，避免 CDN 把 A 域的响应缓存给 B 域
+//   - 未命中的请求不写 CORS 头交由浏览器拦截，而不是返回 403
+//     （同源 POST 也会带 Origin 头，返回 403 会误伤自己）
 func CORSMiddleware(config CORSConfig) gin.HandlerFunc {
+	allowedMethods := strings.Join(config.AllowedMethods, ", ")
+	allowedHeaders := strings.Join(config.AllowedHeaders, ", ")
+	allowedMaxAge := strconv.Itoa(config.MaxAge)
+	allowAll := config.allowsAll()
+
 	return func(c *gin.Context) {
-		origin := c.GetHeader("Origin")
-
-		// 检查来源是否允许
-		allowed := false
-		for _, o := range config.AllowedOrigins {
-			if o == "*" || o == origin {
-				allowed = true
-				break
-			}
-		}
-
-		if !allowed {
-			c.AbortWithStatusJSON(403, gin.H{
-				"code":    "CORS_ERROR",
-				"message": "Origin not allowed",
-			})
-			return
-		}
+		origin := strings.TrimSpace(c.GetHeader("Origin"))
 
 		// 设置 CORS 响应头
-		c.Header("Access-Control-Allow-Origin", origin)
-		c.Header("Access-Control-Allow-Methods", joinStrings(config.AllowedMethods))
-		c.Header("Access-Control-Allow-Headers", joinStrings(config.AllowedHeaders))
-		c.Header("Access-Control-Allow-Credentials", boolToString(config.AllowCredentials))
-		c.Header("Access-Control-Max-Age", intToString(config.MaxAge))
+		if origin != "" {
+			c.Writer.Header().Add("Vary", "Origin")
+
+			switch {
+			case allowAll && !config.AllowCredentials:
+				c.Header("Access-Control-Allow-Origin", AllowAllOrigins)
+			case config.isAllowedOrigin(origin):
+				c.Header("Access-Control-Allow-Origin", origin)
+				if config.AllowCredentials {
+					c.Header("Access-Control-Allow-Credentials", "true")
+				}
+			default:
+				// 不允许的来源：不写 CORS 头，浏览器自行拦截
+				if c.Request.Method == http.MethodOptions {
+					c.AbortWithStatus(http.StatusForbidden)
+					return
+				}
+				c.Next()
+				return
+			}
+
+			c.Header("Access-Control-Allow-Methods", allowedMethods)
+			c.Header("Access-Control-Allow-Headers", allowedHeaders)
+			c.Header("Access-Control-Max-Age", allowedMaxAge)
+			// 让前端能读到链路 ID，便于报障
+			c.Header("Access-Control-Expose-Headers", TraceIDHeader)
+		}
 
 		// 处理预检请求
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatusJSON(204, nil)
+		if c.Request.Method == http.MethodOptions {
+			c.AbortWithStatus(http.StatusNoContent)
 			return
 		}
 
 		c.Next()
 	}
-}
-
-// joinStrings 连接字符串数组
-func joinStrings(strs []string) string {
-	result := ""
-	for i, s := range strs {
-		if i > 0 {
-			result += ", "
-		}
-		result += s
-	}
-	return result
-}
-
-// boolToString 布尔转字符串
-func boolToString(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
-}
-
-// intToString 整数转字符串
-func intToString(i int) string {
-	return utils.ToString(i)
 }

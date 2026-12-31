@@ -14,6 +14,7 @@ const (
 	ErrCodeSystemNotFound        = "SYSTEM.NOT_FOUND"
 	ErrCodeSystemConflict        = "SYSTEM.CONFLICT"
 	ErrCodeSystemTooManyRequests = "SYSTEM.TOO_MANY_REQUESTS"
+	ErrCodeSystemPayloadTooLarge = "SYSTEM.PAYLOAD_TOO_LARGE"
 )
 
 // 认证域错误码 (AUTH.*)

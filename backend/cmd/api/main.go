@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,18 +13,20 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
-	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/auth"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/messaging"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/persistence"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
 	transhttp "github.com/shenfay/go-ddd-scaffold/internal/transport/http"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/handlers"
+	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
 	pkglogger "github.com/shenfay/go-ddd-scaffold/pkg/logger"
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 
@@ -52,8 +55,8 @@ import (
 // @description 使用 JWT Token，格式：Bearer {token}
 
 func main() {
-	// 1. 加载配置
-	cfg, err := config.Load("development")
+	// 1. 加载配置（环境由 APP_ENV 决定）
+	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
@@ -77,53 +80,98 @@ func main() {
 	}
 
 	// 5. 初始化 Redis
-	redisClient := initRedis(cfg.Redis)
+	redisClient, err := persistence.NewRedis(persistence.RedisConfig{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+		PoolSize: cfg.Redis.PoolSize,
+	})
+	if err != nil {
+		log.Fatalf("Failed to connect to Redis: %v", err)
+	}
+	pkglogger.Info("✓ Redis connection established")
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			pkglogger.Warnw("Failed to close Redis client", "error", err.Error())
+		}
+	}()
 
-	// 4. 初始化 Asynq Client
+	// 6. 初始化 Asynq Client
+	// 队列与业务缓存默认同一 Redis 实例（docker-compose 即如此），
+	// 因此只单独下发 asynq.addr，密码与库号沿用 redis 段；
+	// 要把队列拆到独立实例，得先给 asynq 段补 password/db，否则会拿错凭据
 	asynqClient := asynq.NewClient(asynq.RedisClientOpt{
-		Addr: cfg.Asynq.Addr,
+		Addr:     cfg.Asynq.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
 	})
 	defer asynqClient.Close()
 
 	pkglogger.Info("✓ Asynq client initialized")
 
-	// 5. 创建进程内事件总线 + 桥接器
+	// 7. 创建进程内事件总线 + 桥接器
 	inProcessBus := events.NewInProcessBus()
 
 	bridge := messaging.NewBridge(asynqClient)
 	bridge.SubscribeTo(inProcessBus)
 	pkglogger.Info("✓ InProcessBus and Bridge initialized")
 
-	// 6. 初始化服务依赖
+	// 8. 初始化服务依赖：令牌服务下沉到 infra/auth，应用层只看到端口
 	userRepo := repository.NewUserRepository(db)
-	tokenService := authentication.NewTokenServiceImpl(
-		redisClient,
-		cfg.JWT.Secret,
-		cfg.JWT.Issuer,
-		cfg.JWT.AccessExpire,
-		cfg.JWT.RefreshExpire,
-	)
-	authService := authentication.NewService(userRepo, tokenService, inProcessBus, m)
-
-	// 创建认证 Handler
-	authHandler := handlers.NewAuthHandler(authService, tokenService)
-
-	// 5. 设置 Gin 模式
-	if cfg.Server.Mode == "release" {
-		gin.SetMode(gin.ReleaseMode)
+	tokenService, err := auth.NewService(redisClient, auth.Config{
+		JWTSecret:        cfg.JWT.Secret,
+		Issuer:           cfg.JWT.Issuer,
+		AccessTTL:        cfg.JWT.AccessExpire,
+		RefreshTTL:       cfg.JWT.RefreshExpire,
+		MaxDevices:       cfg.Auth.MaxDevicesPerUser,
+		AutoRevokeOldest: cfg.Auth.AutoRevokeOldest,
+		// 撤销时效权衡：默认 false，访问令牌只做无状态校验
+		EnforceSessionAlive: cfg.Auth.EnforceSessionAlive,
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize token service: %v", err)
 	}
+	authService := authentication.NewService(
+		userRepo,
+		tokenService,
+		inProcessBus,
+		m,
+		authentication.LockoutPolicy{
+			MaxFailedAttempts: cfg.Auth.MaxFailedAttempts,
+			LockoutDuration:   cfg.Auth.LockoutDuration,
+		},
+	)
 
-	// 6. 创建路由引擎
+	// 9. 创建认证 Handler
+	authHandler := handlers.NewAuthHandler(authService)
+
+	// 10. 设置 Gin 模式
+	gin.SetMode(ginMode(cfg.Server.Mode))
+
+	// 11. 创建路由引擎
 	engine := gin.New()
 
-	// 7. 注册中间件
-	transhttp.Middlewares(engine, m)
+	// 12. 构造限流器（全局限流 + 登录/注册独立桶）
+	limiters := buildRateLimiters(cfg.RateLimit)
+	defer limiters.stopAll()
 
-	// 8. 创建并配置路由器
-	apiRouter := transhttp.NewRouter(engine, authHandler, tokenService)
+	// 13. 注册全局中间件（唯一顺序入口）
+	transhttp.Middlewares(engine, m, transhttp.MiddlewareConfig{
+		CORS:           toMiddlewareCORS(cfg.CORS),
+		RateLimit:      limiters.general,
+		TrustedProxies: cfg.Server.TrustedProxies,
+		MaxBodySize:    cfg.Server.MaxBodySize,
+	})
+
+	// 14. 创建并配置路由器
+	apiRouter := transhttp.NewRouter(engine, transhttp.RouterDeps{
+		AuthHandler:  authHandler,
+		TokenService: tokenService,
+		RateLimits:   limiters.routerLimits(),
+	})
 	apiRouter.Setup()
 
-	// 7. 创建 HTTP 服务器
+	// 15. 创建 HTTP 服务器
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.Server.Port),
 		Handler:      engine,
@@ -132,23 +180,23 @@ func main() {
 		IdleTimeout:  cfg.Server.IdleTimeout,
 	}
 
-	// 8. 在 goroutine 中启动服务器
+	// 16. 在 goroutine 中启动服务器
 	go func() {
 		log.Printf("Starting server on port %s", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Failed to start server: %v", err)
 		}
 	}()
 
-	// 9. 等待中断信号
+	// 17. 等待中断信号
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
 	log.Println("Shutting down server...")
 
-	// 10. 优雅关闭
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// 18. 优雅关闭（先停止接收新请求，再释放后台资源）
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
@@ -156,6 +204,76 @@ func main() {
 	}
 
 	log.Println("Server stopped gracefully")
+}
+
+// ginMode 将配置的 server.mode 映射为 gin 运行模式
+func ginMode(mode string) string {
+	switch mode {
+	case "release":
+		return gin.ReleaseMode
+	case "test":
+		return gin.TestMode
+	default:
+		return gin.DebugMode
+	}
+}
+
+// rateLimiters 各用途限流器；字段为 nil 表示对应限流关闭
+type rateLimiters struct {
+	general  *middleware.RateLimiter
+	login    *middleware.RateLimiter
+	register *middleware.RateLimiter
+}
+
+// buildRateLimiters 依据 rate_limit 配置构造限流器；enabled=false 时统一返回 nil
+func buildRateLimiters(cfg config.RateLimitConfig) *rateLimiters {
+	if !cfg.Enabled {
+		pkglogger.Warn("Rate limiting is disabled (rate_limit.enabled=false)")
+		return &rateLimiters{}
+	}
+
+	newBucket := func(bucket config.RateLimitBucket) *middleware.RateLimiter {
+		return middleware.NewRateLimiter(middleware.RateLimitSettings{
+			RequestsPerMinute: bucket.Rate,
+			Burst:             bucket.Burst,
+			IdleExpiry:        cfg.Cleanup.IdleExpiry,
+			CleanupInterval:   cfg.Cleanup.Interval,
+		})
+	}
+
+	return &rateLimiters{
+		general:  newBucket(cfg.General),
+		login:    newBucket(cfg.Login),
+		register: newBucket(cfg.Register),
+	}
+}
+
+// routerLimits 提供给路由层的分端点限流桶
+func (r *rateLimiters) routerLimits() *transhttp.RateLimits {
+	return &transhttp.RateLimits{
+		Login:    r.login,
+		Register: r.register,
+	}
+}
+
+// stopAll 停止各限流器的后台回收协程
+func (r *rateLimiters) stopAll() {
+	for _, rl := range []*middleware.RateLimiter{r.general, r.login, r.register} {
+		if rl != nil {
+			rl.Stop()
+		}
+	}
+}
+
+// toMiddlewareCORS 将 infra 配置映射为中间件参数，避免 transport 层反向依赖 config 包
+func toMiddlewareCORS(cfg config.CORSConfig) middleware.CORSConfig {
+	return middleware.CORSConfig{
+		AllowedOrigins:   cfg.AllowedOrigins,
+		AllowedMethods:   cfg.AllowedMethods,
+		AllowedHeaders:   cfg.AllowedHeaders,
+		AllowCredentials: cfg.AllowCredentials,
+		MaxAge:           cfg.MaxAge,
+	}
 }
 
 // initDatabase 初始化数据库连接
@@ -187,26 +305,6 @@ func initDatabase(cfg config.DatabaseConfig, m *metrics.Metrics) (*gorm.DB, erro
 		}()
 	}
 
-	log.Println("Database connection established and tables migrated")
+	log.Println("Database connection established")
 	return db, nil
-}
-
-// initRedis 初始化 Redis 连接
-func initRedis(cfg config.RedisConfig) *redis.Client {
-	client := redis.NewClient(&redis.Options{
-		Addr:     cfg.Addr,
-		Password: cfg.Password,
-		DB:       cfg.DB,
-		PoolSize: cfg.PoolSize,
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := client.Ping(ctx).Err(); err != nil {
-		log.Fatalf("Failed to connect to Redis: %v", err)
-	}
-
-	log.Println("Redis connection established")
-	return client
 }

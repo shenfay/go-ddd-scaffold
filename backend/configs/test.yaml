@@ -1,0 +1,95 @@
+# 测试环境配置（集成测试使用，见 test/integration）
+# 密钥为固定测试值，仅允许在非 release 模式使用
+
+server:
+  port: 8081
+  mode: test
+  read_timeout: 30s
+  write_timeout: 30s
+  idle_timeout: 60s
+  shutdown_timeout: 5s
+  # 测试环境直连，不信任任何 X-Forwarded-For
+  trusted_proxies: []
+  max_body_size: 1048576
+
+database:
+  host: localhost
+  port: 5432
+  name: go_ddd_scaffold_test
+  user: postgres
+  password: postgres
+  ssl_mode: disable
+  max_open_conns: 10
+  max_idle_conns: 2
+  conn_max_lifetime: 1m
+
+redis:
+  addr: localhost:6379
+  password: ""
+  db: 1
+  pool_size: 5
+
+jwt:
+  secret: integration-test-key-do-not-reuse-0123456789abcdef
+  access_expire: 5m
+  refresh_expire: 1h
+  issuer: go-ddd-scaffold-test
+
+asynq:
+  addr: localhost:6379
+  concurrency: 2
+  queues:
+    critical: 6
+    default: 3
+    low: 1
+
+logger:
+  level: error
+  format: console
+  output_path: stdout
+
+cors:
+  allowed_origins: ["http://localhost:3000"]
+  allowed_methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+  allowed_headers: ["Authorization", "Content-Type"]
+  allow_credentials: false
+  max_age: 300
+
+rate_limit:
+  enabled: false
+  general:
+    rate: 1000
+    burst: 1000
+  login:
+    rate: 1000
+    burst: 1000
+  register:
+    rate: 1000
+    burst: 1000
+  cleanup:
+    interval: 1m
+    idle_expiry: 1m
+
+auth:
+  max_devices_per_user: 3
+  auto_revoke_oldest: true
+  # 测试环境保持与生产默认一致：鉴权不依赖 Redis 可用性
+  enforce_session_alive: false
+  email_verification_expire: 1h
+  password_reset_expire: 10m
+  max_failed_attempts: 3
+  lockout_duration: 1m
+
+email:
+  provider: log
+  from: test@example.com
+  from_name: Go DDD Scaffold Test
+  verification_url_template: "http://localhost:3000/verify-email?token=%s"
+  password_reset_url_template: "http://localhost:3000/reset-password?token=%s"
+  smtp:
+    host: localhost
+    port: 1025
+    username: ""
+    password: ""
+    use_tls: false
+    timeout: 5s

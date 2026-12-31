@@ -7,23 +7,40 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// 账户锁定策略的领域默认值：聚合自身必须在没有外部配置时也能守住安全底线，
+// 因此这里导出为单一来源，应用层兜底与配置层 setDefaults 都引用它，
+// 避免“配置写 5 次、实体兜底 15 分钟、应用层另一套”这类三处各说各话。
+const (
+	// DefaultMaxFailedAttempts 触发临时锁定的默认连续失败次数
+	DefaultMaxFailedAttempts = 5
+	// DefaultLockoutDuration 默认锁定时长；取 15 分钟是为了压过常见的口令枚举脚本
+	// 的重试节奏，同时不至于把误操作的用户永久挡在门外
+	DefaultLockoutDuration = 15 * time.Minute
+)
+
 // User 用户聚合根
 // 封装用户身份、凭据和生命周期状态
 type User struct {
-	ID             string     `json:"id"`                       // 用户唯一标识
-	Email          string     `json:"email"`                    // 用户邮箱
-	Password       string     `json:"-"`                        // 密码哈希（不序列化）
-	EmailVerified  bool       `json:"email_verified"`           // 邮箱验证状态
-	Locked         bool       `json:"locked"`                   // 账户锁定状态
-	FailedAttempts int        `json:"failed_attempts"`          // 连续登录失败次数
-	LastLoginAt    *time.Time `json:"last_login_at,omitempty"`  // 最后登录时间
-	CreatedAt      time.Time  `json:"created_at"`               // 创建时间
-	UpdatedAt      time.Time  `json:"updated_at"`               // 更新时间
+	ID             string     `json:"id"`                      // 用户唯一标识
+	Email          string     `json:"email"`                   // 用户邮箱
+	Password       string     `json:"-"`                       // 密码哈希（不序列化）
+	EmailVerified  bool       `json:"email_verified"`          // 邮箱验证状态
+	Locked         bool       `json:"locked"`                  // 管理员强制锁定（不会自动解除）
+	LockedUntil    *time.Time `json:"locked_until,omitempty"`  // 失败次数过多导致的临时锁定截止时间
+	FailedAttempts int        `json:"failed_attempts"`         // 连续登录失败次数
+	LastLoginAt    *time.Time `json:"last_login_at,omitempty"` // 最后登录时间
+	CreatedAt      time.Time  `json:"created_at"`              // 创建时间
+	UpdatedAt      time.Time  `json:"updated_at"`              // 更新时间
 }
 
 // NewUser 创建新用户
 // 邮箱格式无效或密码不符合要求时返回错误
 func NewUser(email, password string) (*User, error) {
+	normalizedEmail, err := ValidateEmail(email)
+	if err != nil {
+		return nil, err
+	}
+
 	hashedPassword, err := HashPassword(password)
 	if err != nil {
 		return nil, err
@@ -32,7 +49,7 @@ func NewUser(email, password string) (*User, error) {
 	now := utils.Now()
 	return &User{
 		ID:             utils.GenerateID(),
-		Email:          email,
+		Email:          normalizedEmail,
 		Password:       hashedPassword,
 		EmailVerified:  false,
 		Locked:         false,
@@ -48,23 +65,58 @@ func (u *User) VerifyPassword(password string) bool {
 	return err == nil
 }
 
-// IsLocked 检查账户是否因登录失败次数过多而被锁定
+// IsLocked 检查账户当前是否被锁定。
+//
+// 临时锁定以 locked_until 表达，到期后自动可登录；
+// Locked 仅用于管理员强制锁定，必须显式解锁。
 func (u *User) IsLocked() bool {
-	return u.Locked
+	if u.Locked {
+		return true
+	}
+	return u.LockedUntil != nil && utils.Now().Before(*u.LockedUntil)
 }
 
-// IncrementFailedAttempts 增加失败尝试次数
-func (u *User) IncrementFailedAttempts(maxAttempts int) {
+// LockExpiresAt 返回当前临时锁定的截止时间，未处于临时锁定时返回 nil
+func (u *User) LockExpiresAt() *time.Time {
+	if u.LockedUntil != nil && utils.Now().Before(*u.LockedUntil) {
+		return u.LockedUntil
+	}
+	return nil
+}
+
+// IncrementFailedAttempts 增加失败尝试次数；
+// 达到 maxAttempts 时锁定账户 lockoutDuration，锁定期满后自动失效。
+//
+// 非法阈值（maxAttempts<=0）回退到领域默认值：否则 "FailedAttempts >= 0" 恒成立，
+// 一次笔误就会让账户在首次失败时即被锁定（拒绝服务）。
+func (u *User) IncrementFailedAttempts(maxAttempts int, lockoutDuration time.Duration) {
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxFailedAttempts
+	}
+
 	u.FailedAttempts++
 	u.UpdatedAt = utils.Now()
 
 	if u.FailedAttempts >= maxAttempts {
-		u.Locked = true
+		if lockoutDuration <= 0 {
+			lockoutDuration = DefaultLockoutDuration
+		}
+		until := u.UpdatedAt.Add(lockoutDuration)
+		u.LockedUntil = &until
 	}
 }
 
-// ResetFailedAttempts 重置失败尝试次数
+// ResetFailedAttempts 登录成功后重置失败计数与临时锁定
 func (u *User) ResetFailedAttempts() {
+	u.FailedAttempts = 0
+	u.LockedUntil = nil
+	u.UpdatedAt = utils.Now()
+}
+
+// Unlock 解除锁定（含管理员强制锁定），供后台运维或解锁流程调用
+func (u *User) Unlock() {
+	u.Locked = false
+	u.LockedUntil = nil
 	u.FailedAttempts = 0
 	u.UpdatedAt = utils.Now()
 }
@@ -90,13 +142,21 @@ func (u *User) ChangePassword(newPassword string) error {
 	}
 
 	u.Password = hashedPassword
-	u.UpdatedAt = utils.Now()
+	// 改密码视为一次凭证刷新，顺带解除失败计数与临时锁定
+	u.ResetFailedAttempts()
 	return nil
 }
 
-// UpdateEmail 更新邮箱
+// UpdateEmail 更新邮箱；非法邮箱返回错误
 func (u *User) UpdateEmail(newEmail string) error {
-	u.Email = newEmail
+	normalized, err := ValidateEmail(newEmail)
+	if err != nil {
+		return err
+	}
+
+	u.Email = normalized
+	// 换邮箱后原验证结果不再成立，需要重新走验证流程
+	u.EmailVerified = false
 	u.UpdatedAt = utils.Now()
 	return nil
 }

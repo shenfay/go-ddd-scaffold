@@ -16,22 +16,26 @@ import (
 
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/auth"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
 	transhttp "github.com/shenfay/go-ddd-scaffold/internal/transport/http"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/handlers"
+	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 )
 
 // AuthIntegrationSuite 认证集成测试套件
 type AuthIntegrationSuite struct {
 	suite.Suite
+	cfg          *config.Config
 	db           *gorm.DB
 	redis        *redis.Client
 	asynqClient  *asynq.Client
 	router       *gin.Engine
 	authService  *authentication.Service
 	tokenService authentication.TokenService
+	metrics      *metrics.Metrics
 }
 
 // SetupSuite 在测试套件开始前执行一次
@@ -40,7 +44,7 @@ func (s *AuthIntegrationSuite) SetupSuite() {
 	gin.SetMode(gin.TestMode)
 
 	// 加载配置
-	cfg, err := config.Load("test")
+	cfg, err := config.LoadWithEnv("test")
 	if err != nil {
 		// 如果 test 配置不存在，使用默认配置
 		cfg = &config.Config{
@@ -79,6 +83,7 @@ func (s *AuthIntegrationSuite) SetupSuite() {
 	s.initAsynqClient(cfg.Redis)
 
 	// 初始化服务
+	s.cfg = cfg
 	s.initServices(cfg)
 
 	// 初始化路由
@@ -154,30 +159,62 @@ func (s *AuthIntegrationSuite) initAsynqClient(cfg config.RedisConfig) {
 // initServices 初始化服务
 func (s *AuthIntegrationSuite) initServices(cfg *config.Config) {
 	userRepo := repository.NewUserRepository(s.db)
-	tokenService := authentication.NewTokenServiceImpl(
-		s.redis,
-		cfg.JWT.Secret,
-		cfg.JWT.Issuer,
-		cfg.JWT.AccessExpire,
-		cfg.JWT.RefreshExpire,
-	)
+	tokenService, err := auth.NewService(s.redis, auth.Config{
+		JWTSecret:           cfg.JWT.Secret,
+		Issuer:              cfg.JWT.Issuer,
+		AccessTTL:           cfg.JWT.AccessExpire,
+		RefreshTTL:          cfg.JWT.RefreshExpire,
+		MaxDevices:          cfg.Auth.MaxDevicesPerUser,
+		AutoRevokeOldest:    cfg.Auth.AutoRevokeOldest,
+		EnforceSessionAlive: cfg.Auth.EnforceSessionAlive,
+	})
+	s.Require().NoError(err, "Failed to initialize token service")
 	s.tokenService = tokenService
 	inProcessBus := events.NewInProcessBus()
 	registry := prometheus.NewRegistry() // 创建独立的 Prometheus 注册表
-	m := metrics.NewMetrics(registry)    // 创建 Metrics 实例
-	s.authService = authentication.NewService(userRepo, tokenService, inProcessBus, m)
+	s.metrics = metrics.NewMetrics(registry)
+	s.authService = authentication.NewService(
+		userRepo,
+		tokenService,
+		inProcessBus,
+		s.metrics,
+		authentication.LockoutPolicy{
+			MaxFailedAttempts: cfg.Auth.MaxFailedAttempts,
+			LockoutDuration:   cfg.Auth.LockoutDuration,
+		},
+	)
 }
 
 // initRouter 初始化路由
+//
+// 全局中间件与生产入口保持一致：handler 统一把错误交给 c.Errors，
+// 由 ErrorHandling 渲染，测试若少装这一环就拿不到错误响应体。
 func (s *AuthIntegrationSuite) initRouter() {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
+	transhttp.Middlewares(router, s.metrics, transhttp.MiddlewareConfig{
+		CORS: middleware.CORSConfig{
+			AllowedOrigins: []string{"http://localhost:3000"},
+			AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+			AllowedHeaders: []string{"Authorization", "Content-Type"},
+			MaxAge:         300,
+		},
+		// 测试不做限流，避免用例间相互消耗令牌桶
+		RateLimit:      nil,
+		TrustedProxies: nil,
+		MaxBodySize:    1 << 20,
+	})
+
 	// 创建 Handler
-	authHandler := handlers.NewAuthHandler(s.authService, s.tokenService)
+	authHandler := handlers.NewAuthHandler(s.authService)
 
 	// 使用 Router 集中注册路由
-	apiRouter := transhttp.NewRouter(router, authHandler, s.tokenService)
+	apiRouter := transhttp.NewRouter(router, transhttp.RouterDeps{
+		AuthHandler:  authHandler,
+		TokenService: s.tokenService,
+		RateLimits:   nil,
+	})
 	apiRouter.Setup()
 
 	s.router = router

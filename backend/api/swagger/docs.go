@@ -37,6 +37,7 @@ const docTemplate = `{
                 "tags": [
                     "Authentication"
                 ],
+                "summary": "List active devices",
                 "responses": {
                     "200": {
                         "description": "OK",
@@ -53,13 +54,14 @@ const docTemplate = `{
                 }
             }
         },
-        "/auth/devices/{token}": {
+        "/auth/devices/{id}": {
             "delete": {
                 "security": [
                     {
                         "BearerAuth": []
                     }
                 ],
+                "description": "撤销目标会话与其刷新令牌，访问令牌的残留窗口同 /auth/logout。",
                 "produces": [
                     "application/json"
                 ],
@@ -70,8 +72,8 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "Device token",
-                        "name": "token",
+                        "description": "Session ID returned by GET /auth/devices",
+                        "name": "id",
                         "in": "path",
                         "required": true
                     }
@@ -92,6 +94,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Device not found",
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
@@ -175,6 +183,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
+                "description": "只撤销当前设备的会话与刷新令牌；已签发的访问令牌在 jwt.access_expire 内仍可用，\n需要即刻失效请开启 auth.enforce_session_alive。",
                 "consumes": [
                     "application/json"
                 ],
@@ -187,10 +196,9 @@ const docTemplate = `{
                 "summary": "User logout",
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "退出成功",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
                         }
                     },
                     "401": {
@@ -209,6 +217,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
+                "description": "全端下线：删掉该用户全部会话与刷新令牌，账号疑似被盗时的自助止血入口。",
                 "produces": [
                     "application/json"
                 ],
@@ -475,6 +484,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
                     "404": {
                         "description": "User not found",
                         "schema": {
@@ -604,7 +619,8 @@ const docTemplate = `{
                 "is_current": {
                     "type": "boolean"
                 },
-                "token_id": {
+                "session_id": {
+                    "description": "SessionID 会话标识，用于踢下线；与刷新令牌不同值，不会泄露凭证",
                     "type": "string"
                 },
                 "user_agent": {

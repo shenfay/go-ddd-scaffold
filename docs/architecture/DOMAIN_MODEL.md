@@ -533,16 +533,16 @@ func (e *AccountLocked) OccurredAt() time.Time { return e.Timestamp }
 ```go
 type TokenRefreshed struct {
     UserID    string    `json:"user_id"`
-    OldToken  string    `json:"old_token"`
-    NewToken  string    `json:"new_token"`
+    IP        string    `json:"ip"`
+    Device    string    `json:"device"`
     Timestamp time.Time `json:"timestamp"`
 }
 
-func NewTokenRefreshedEvent(userID, oldToken, newToken string) *TokenRefreshed {
+func NewTokenRefreshedEvent(userID, ip, device string) *TokenRefreshed {
     return &TokenRefreshed{
         UserID:    userID,
-        OldToken:  oldToken,
-        NewToken:  newToken,
+        IP:        ip,
+        Device:    device,
         Timestamp: time.Now(),
     }
 }
@@ -551,10 +551,41 @@ func (e *TokenRefreshed) EventName() string     { return "user.token_refreshed" 
 func (e *TokenRefreshed) OccurredAt() time.Time { return e.Timestamp }
 ```
 
+> **安全约定**：领域事件会被桥接到集成队列并落库（`audit_logs` / `activity_logs`），
+> 因此载荷**不得携带令牌明文**（旧、新刷新令牌都不行）——一旦入库即等同于凭据泄露。
+> 审计只保留可定位问题的非敏感维度：谁、从哪个 IP、哪类设备。
+
 **触发时机**：
 - 用户刷新 Access Token
 
-#### 7. UserProfileUpdated（用户资料更新）
+#### 7. DeviceSessionsEvicted（并发会话超限驱逐）
+
+```go
+type DeviceSessionsEvicted struct {
+    UserID            string    `json:"user_id"`
+    Email             string    `json:"email"`
+    IP                string    `json:"ip"`
+    UserAgent         string    `json:"user_agent"`
+    Device            string    `json:"device"`
+    RevokedSessionIDs []string  `json:"revoked_session_ids"`
+    Timestamp         time.Time `json:"timestamp"`
+}
+
+// 无被驱逐会话时返回 nil，调用方无需自行判空
+func NewDeviceSessionsEvictedEvent(userID, email, ip, userAgent, device string, revokedSessionIDs []string) *DeviceSessionsEvicted
+```
+
+**触发时机**：
+- 注册 / 登录 / 刷新导致某用户的在线会话数超过 `auth.max_devices_per_user`，
+  且 `auth.auto_revoke_oldest=true`（默认）时，按建立时间淘汰最旧会话
+
+**设计要点**：
+- 淘汰动作发生在 `infra/auth` 的会话存储里，但“要不要告知”属于业务判定，
+  因此端口只经 `TokenPair.RevokedSessions` 回传会话 ID，发布时机由应用层决定
+- `RevokedSessionIDs` 是会话标识而非凭证，可安全入库；被驱逐会话的刷新令牌绝不出现
+- 挤占对用户表现为“突然掉线”，是典型的账号接管线索，故走 `critical` 队列并记入审计（状态 `FAILED`）
+
+#### 8. UserProfileUpdated（用户资料更新）
 
 ```go
 type UserProfileUpdated struct {
@@ -593,6 +624,8 @@ const (
     EventUserAccountLocked  EventName = "user.account_locked"
     EventUserLoggedOut      EventName = "user.logged_out"
     EventUserTokenRefreshed EventName = "user.token_refreshed"
+    // 会话超限驱逐：旧设备被强制下线
+    EventUserDeviceSessionsEvicted EventName = "user.device_sessions_evicted"
     EventUserProfileUpdated EventName = "user.profile_updated"
 )
 ```
@@ -601,15 +634,19 @@ const (
 
 ### 事件类型清单
 
-| 事件常量 | 事件结构体 | 触发时机 | 监听器 |
-|---------|-----------|---------|--------|
-| `user.registered` | UserRegistered | 用户注册 | AuditLog, ActivityLog, Email |
-| `user.logged_in` | UserLoggedIn | 用户登录 | AuditLog, ActivityLog, Security |
-| `user.logged_out` | UserLoggedOut | 用户登出 | ActivityLog |
-| `user.login_failed` | LoginFailed | 登录失败 | AuditLog |
-| `user.account_locked` | AccountLocked | 账户锁定 | AuditLog, Email |
-| `user.token_refreshed` | TokenRefreshed | Token 刷新 | ActivityLog |
-| `user.profile_updated` | UserProfileUpdated | 资料更新 | AuditLog
+监听器列为 Worker 侧实际绑定（见 `cmd/worker/main.go` 的 `buildEventBindings`）；
+标注“待实现”的是模板预留能力，下游接入邮件时补齐。
+
+| 事件常量 | 事件结构体 | 触发时机 | 监听器 | 队列 |
+|---------|-----------|---------|--------|------|
+| `user.registered` | UserRegistered | 用户注册 | ActivityLog | default |
+| `user.logged_in` | UserLoggedIn | 用户登录 | AuditLog, ActivityLog | default |
+| `user.logged_out` | UserLoggedOut | 单设备登出 / 全端下线 | ActivityLog | default |
+| `user.login_failed` | LoginFailed | 登录失败（密码错、锁定中、邮箱非法） | AuditLog | critical |
+| `user.account_locked` | AccountLocked | 连续失败达阈值触发临时锁定 | AuditLog, Email（待实现） | critical |
+| `user.token_refreshed` | TokenRefreshed | Token 轮换 | ActivityLog | default |
+| `user.device_sessions_evicted` | DeviceSessionsEvicted | 会话数超限淘汰最旧设备 | AuditLog | critical |
+| `user.profile_updated` | UserProfileUpdated | 资料（含邮箱）更新 | AuditLog | default |
 
 ## 仓储接口
 

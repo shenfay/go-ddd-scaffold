@@ -8,7 +8,7 @@
 
 | 软件 | 版本 | 用途 | 安装方式 |
 |------|------|------|---------|
-| Go | 1.21+ | 后端运行时 | `brew install go` |
+| Go | 1.27+ | 后端运行时 | `brew install go` |
 | PostgreSQL | 14+ | 主数据库 | `brew install postgresql` |
 | Redis | 7+ | 缓存/会话存储 | `brew install redis` |
 
@@ -28,22 +28,18 @@
 ```bash
 # 1. 克隆项目
 git clone <repository-url>
-cd ddd-scaffold
+cd go-ddd-scaffold
 
-# 2. 启动所有基础设施（PostgreSQL + Redis）
-docker-compose up -d postgres redis
+# 2. 准备密钥：compose 读的是仓库根的 .env（不是 backend/configs/.env）
+#    已有一份则不动，没有就生成一份
+[ -f .env ] || echo "APP_JWT_SECRET=$(cd backend && make gen-secret)" > .env
 
-# 3. 等待服务就绪（约 10 秒）
-sleep 10
+# 3. 启动全部服务（postgres + redis + migrate + api + worker）
+#    schema 由一次性的 migrate 服务建好，api/worker 等它跑完再启动
+docker compose up -d
 
-# 4. 进入后端目录
-cd backend
-
-# 5. 运行数据库迁移
-make migrate up
-
-# 6. 启动 API 服务
-make run api
+# 4. 查看启动日志
+docker compose logs -f api
 ```
 
 **验证服务**：
@@ -54,6 +50,9 @@ curl http://localhost:8080/health
 # 访问 Swagger 文档
 open http://localhost:8080/swagger/index.html
 ```
+
+> 只想先跑数据库再接后端：`docker compose up -d postgres redis`，
+> 然后 `cd backend && make migrate up && make run api`。
 
 ### 方式二：本地安装（开发推荐）
 
@@ -74,41 +73,49 @@ redis-cli ping  # 应返回 PONG
 #### 步骤 2：创建数据库
 
 ```bash
-# 创建数据库
-psql -U postgres -c "CREATE DATABASE ddd_scaffold;"
-psql -U postgres -c "CREATE USER ddd_scaffold WITH PASSWORD 'ddd_scaffold';"
-psql -U postgres -c "GRANT ALL PRIVILEGES ON DATABASE ddd_scaffold TO ddd_scaffold;"
+# 创建数据库（名称需与 configs/development.yaml 的 database.name 一致）
+psql -U postgres -c "CREATE DATABASE go_ddd_scaffold;"
 ```
 
-#### 步骤 3：配置环境变量
+#### 步骤 3：准备配置与密钥
+
+`APP_JWT_SECRET` 没有默认值，缺失或太短时启动即失败（`config.Validate` 会拒绝弱密钥与占位值），
+迁移命令同样需要它，因此必须在建表前配好。
 
 ```bash
 cd backend
+# 推荐：生成 configs/.env 并写入随机密钥（已存在则不动）
+make setup
+
+# 或手工复制后编辑
 cp configs/.env.example configs/.env
-
-# 编辑配置文件（根据实际情况修改）
-vim configs/.env
+openssl rand -base64 48   # 写入 APP_JWT_SECRET
 ```
 
-**关键配置项**：
+**关键配置项**（环境变量统一 `APP_` 前缀，层级用下划线分隔，优先级高于配置文件）：
 ```env
-# 数据库配置
-DB_HOST=localhost
-DB_PORT=5432
-DB_USER=postgres
-DB_PASSWORD=your_password
-DB_NAME=ddd_scaffold
+# 运行环境：决定加载 configs/{APP_ENV}.yaml
+APP_ENV=development
 
-# Redis 配置
-REDIS_HOST=localhost
-REDIS_PORT=6379
-REDIS_PASSWORD=
+# 数据库
+APP_DATABASE_HOST=localhost
+APP_DATABASE_PORT=5432
+APP_DATABASE_USER=postgres
+APP_DATABASE_PASSWORD=your_password
+APP_DATABASE_NAME=go_ddd_scaffold
 
-# JWT 配置
-JWT_SECRET=your-secret-key-change-in-production
-JWT_ACCESS_TOKEN_EXPIRY=15m
-JWT_REFRESH_TOKEN_EXPIRY=7d
+# Redis（地址而非 host/port 两段）
+APP_REDIS_ADDR=localhost:6379
+APP_ASYNQ_ADDR=localhost:6379
+
+# JWT：必填，至少 32 字节
+APP_JWT_SECRET=<make gen-secret 的输出>
+# 访问令牌有效期；它同时是“撤销设备/全端下线后的最大生效延迟”
+APP_JWT_ACCESS_EXPIRE=15m
+APP_JWT_REFRESH_EXPIRE=168h
 ```
+
+> 完整的可覆盖键名见 `configs/.env.example`，全量配置见 `configs/development.yaml`。
 
 #### 步骤 4：安装依赖并运行
 

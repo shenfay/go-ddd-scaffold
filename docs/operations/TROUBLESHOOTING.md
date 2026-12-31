@@ -279,17 +279,89 @@ grep "TRACE_ID_HERE" /tmp/api.log
 
 **排查**：
 ```bash
-# 1. 检查 JWT Secret 配置
-cat backend/configs/.env | grep JWT_SECRET
+# 1. 检查 JWT Secret 配置（环境变量名统一 APP_ 前缀，优先级高于配置文件）
+cat backend/configs/.env | grep APP_JWT_SECRET
+echo "${APP_JWT_SECRET:-未设置}"
 
-# 2. 检查 Token 是否过期
-# 访问 https://jwt.io 解码 Token
+# 2. 检查令牌声明：应含 sub / iss / sid，缺少 sid 的旧令牌无法用 /auth/logout 定位会话
+#    （可解码确认，不要只凭到期时间判断）
 
 # 3. 刷新 Token
 curl -X POST http://localhost:8080/api/v1/auth/refresh \
   -H "Content-Type: application/json" \
   -d '{"refresh_token": "YOUR_REFRESH_TOKEN"}'
 ```
+
+#### 症状：升级后所有用户被要求重新登录
+
+这是预期行为，不是缺陷。会话存储布局改版（刷新令牌与会话 ID 拆成两个值，键名与结构均不同），
+旧键不再被新代码读取，因此已登录设备会回到未登录态。
+
+```bash
+# 旧布局键（无项目前缀）已无人读取，会随各自 TTL 自然消失；
+# 需要立刻回收内存时手动清理（会话库内只有令牌数据，不影响业务数据）
+for pattern in 'auth:token:*' 'auth:devices:*' 'auth:blacklist:*'; do
+  redis-cli --scan --pattern "$pattern" | xargs redis-cli UNLINK
+done
+
+# 新布局键前缀统一为 go_ddd_scaffold:，可按用户核对会话是否真的登记上了
+redis-cli --scan --pattern 'go_ddd_scaffold:user_session:*'
+```
+
+> 发布说明里请写明“本次升级需重新登录”，否则会被当成登录态 Bug 报上来。
+
+#### 症状：用户反馈“设备莫名掉线”
+
+开启 `auth.auto_revoke_oldest`（模板默认）后，登录设备数超过
+`auth.max_devices_per_user` 会按建立时间踢掉最旧会话。
+
+```sql
+-- 看是谁的哪次登录挤占了旧设备
+SELECT created_at, user_id, ip, device, metadata
+FROM audit_logs
+WHERE action = 'user.device_sessions_evicted'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+```bash
+# 看该用户当前活跃会话数（ZCARD 即会话个数）
+redis-cli ZCARD "go_ddd_scaffold:user_session:<USER_ID>"
+```
+
+**判定**：同一用户短时间内出现大量驱逐事件，且 `ip` 分散，是账号被撞库的典型信号，
+应转入锁定与凭证重置流程；确认是误伤则调高 `APP_AUTH_MAX_DEVICES_PER_USER`，
+或关闭 `APP_AUTH_AUTO_REVOKE_OLDEST`（此时上限只告警不挤占）。
+
+#### 症状：已经退出的设备仍能调用接口
+
+先分清是“会话没删掉”还是“访问令牌还没到期”。默认配置下访问令牌只做无状态签名校验，
+撤销动作删的是会话与刷新令牌，`jwt.access_expire`（模板默认 15 分钟）内旧访问令牌仍能通过鉴权。
+
+```bash
+# 1. 会话是否真的删了：返回 nil 说明撤销已生效，剩下的只是访问令牌剩余寿命
+redis-cli GET "go_ddd_scaffold:device:<SESSION_ID>"
+redis-cli ZCARD "go_ddd_scaffold:user_session:<USER_ID>"
+
+# 2. 令牌还剩多久：解码 payload 看 exp（Unix 秒），与当前时间之差就是最大残留窗口
+```
+
+```sql
+-- 会话确实被撤销过（全端下线与被淘汰都会留痕）
+SELECT created_at, action, ip, metadata FROM audit_logs
+WHERE user_id = '<USER_ID>' AND action LIKE 'user.%'
+ORDER BY created_at DESC LIMIT 10;
+```
+
+要求即刻失效时打开会话存活强校验，无需改代码：
+
+```bash
+APP_AUTH_ENFORCE_SESSION_ALIVE=true   # 或 configs/{APP_ENV}.yaml 的 auth.enforce_session_alive
+```
+
+> 打开后 Redis 进入鉴权链路，它的抖动会直接表现为认证失败。此时服务故障返回的是 **500** 而不是 401，
+> 客户端不得按“令牌失效”清理登录态；若上线后反馈“所有人突然掉线”，先查 Redis 可用性与键前缀是否变更
+> （前缀变更等价于全端下线）。
 
 ### 请求限流
 
@@ -303,10 +375,15 @@ curl -X POST http://localhost:8080/api/v1/auth/refresh \
 ```
 
 **解决方案**：
+限流参数已外置到配置（不再改代码），按入口分别调整：
+
 ```bash
-# 调整限流配置
-# backend/internal/transport/http/middleware/ratelimit.go
-# 修改 rate 和 burst 参数
+# backend/configs/.env 或 configs/{APP_ENV}.yaml 的 rate_limit 段
+APP_RATE_LIMIT_ENABLED=true
+APP_RATE_LIMIT_GENERAL_RATE=100    # 通用入口：每秒补充速率
+APP_RATE_LIMIT_GENERAL_BURST=200   # 通用入口：桶容量
+APP_RATE_LIMIT_LOGIN_RATE=5
+APP_RATE_LIMIT_LOGIN_BURST=10
 ```
 
 ## 监控问题

@@ -159,11 +159,16 @@ func (u *User) VerifyPassword(password string) bool {
 ```
 internal/app/
 └── authentication/
-    ├── service.go          # 认证应用服务
-    ├── dto.go              # 请求/响应 DTO
+    ├── service.go          # 认证应用服务（用例编排）
+    ├── dto.go              # 请求/响应 Command
     ├── mapper.go           # DTO 与领域对象转换
-    └── token_service.go    # Token 生成服务
+    ├── ports.go            # TokenService 等出站端口（只定义抽象，不含 redis/jwt）
+    └── service_test.go     # 以内存替身验证编排规则
 ```
+
+> 端口定义在应用层、适配器实现在基础设施层，依赖方向严格保持 `transport → app → domain ← infra`：
+> `internal/app`、`internal/domain` 均不得 import `redis`/`golang-jwt`（可用
+> `go list -deps ./internal/app/... | grep -E 'redis|jwt'` 校验，应为空）。
 
 **代码示例**：
 ```go
@@ -191,9 +196,16 @@ func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*AuthRespo
         return nil, err
     }
     
-    // 4. 生成 Token（应用服务）
-    tokens, err := s.tokenService.GenerateTokens(ctx, user.ID, user.Email)
-    
+    // 4. 登记会话并签发令牌（经应用层端口 IssueSession，具体实现位于 infra/auth）
+    tokens, err := s.tokenService.IssueSession(ctx, user.ID, user.Email, DeviceSession{
+        IP:         cmd.IP,
+        UserAgent:  cmd.UserAgent,
+        DeviceType: cmd.DeviceType,
+    })
+    if err != nil {
+        return nil, err
+    }
+
     // 5. 发布领域事件（同步，经过 InProcessBus）
     s.eventBus.Publish(ctx, user.NewUserRegisteredEvent(user.ID, user.Email))
     
@@ -230,10 +242,13 @@ internal/infra/
 │   └── audit_log.go      # AuditLogRepository 实现
 ├── persistence/
 │   ├── db.go             # 数据库连接
-│   └── redis.go          # Redis 连接
-├── redis/
-│   ├── token_store.go    # Token 存储
-│   └── device_store.go   # 设备会话存储
+│   └── redis.go          # Redis 连接（api 与 worker 共用）
+├── auth/                 # authentication.TokenService 端口适配器
+│   ├── service.go        # 会话生命周期：签发/解析/撤销
+│   ├── token_codec.go    # JWT 编解码与配置校验
+│   ├── store.go          # Redis 会话存储（四键布局 + ZSET 索引）
+│   ├── service_test.go   # miniredis 覆盖真实键结构与淘汰/过期语义
+│   └── token_codec_test.go
 └── messaging/
     └── event_bus.go      # 事件总线实现
 ```

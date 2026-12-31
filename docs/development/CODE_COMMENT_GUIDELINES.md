@@ -93,30 +93,44 @@ func (h *AuthHandler) Register(c *gin.Context) {
 //   - *ServiceAuthResponse: 用户数据和认证令牌
 //   - error: 注册失败时返回错误（邮箱已存在、验证错误等）
 func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*ServiceAuthResponse, error) {
-    // 1. 检查邮箱是否已存在
-    if s.userRepo.ExistsByEmail(ctx, cmd.Email) {
-        return nil, userErr.ErrEmailAlreadyExists
-    }
-
-    // 2. 创建用户实体
-    u, err := user.NewUser(cmd.Email, cmd.Password)
+    // 1. 先规范化邮箱，再查重；否则大小写不同的同一邮箱能绕过唯一索引
+    normalizedEmail, err := user.ValidateEmail(cmd.Email)
     if err != nil {
         return nil, err
     }
 
-    // 3. 持久化用户到数据库
-    if err := s.userRepo.Create(ctx, u); err != nil {
-        return nil, fmt.Errorf("failed to create user: %w", err)
+    // 2. 检查邮箱是否已存在
+    if s.userRepo.ExistsByEmail(ctx, normalizedEmail) {
+        return nil, userErr.ErrEmailAlreadyExists
     }
 
-    // 4. 生成认证令牌
-    tokens, err := s.tokenService.GenerateTokens(ctx, u.ID, u.Email)
+    // 3. 创建用户实体
+    u, err := user.NewUser(normalizedEmail, cmd.Password)
     if err != nil {
-        return nil, fmt.Errorf("failed to generate tokens: %w", err)
+        return nil, err
     }
 
-    // 5. 发布领域事件（异步，非阻塞）
-    s.publisher.Publish(ctx, user.NewUserRegisteredEvent(u.ID, u.Email))
+    // 4. 持久化用户到数据库
+    if err := s.userRepo.Create(ctx, u); err != nil {
+        return nil, err
+    }
+
+    // 5. 签发令牌并登记会话：注册留下的会话也要能被列出与撤销
+    tokens, err := s.tokenService.IssueSession(ctx, u.ID, u.Email, DeviceSession{
+        IP:         cmd.IP,
+        UserAgent:  cmd.UserAgent,
+        DeviceType: cmd.DeviceType,
+    })
+    if err != nil {
+        return nil, err
+    }
+
+    // 6. 发布领域事件（审计旁路，投递失败降级为日志，不拖垮主流程）
+    appevent.TryPublish(ctx, s.eventBus, &user.UserRegistered{
+        UserID:    u.ID,
+        Email:     u.Email,
+        Timestamp: utils.Now(),
+    })
 
     return &ServiceAuthResponse{
         User:         u,

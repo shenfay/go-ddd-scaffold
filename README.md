@@ -43,8 +43,8 @@
 
 ### 前置要求
 
-- Go 1.21+
-- PostgreSQL 14+
+- Go 1.27+
+- PostgreSQL 14+（仓库的 compose 使用 15-alpine）
 - Redis 7+
 - Docker & Docker Compose（可选）
 
@@ -56,16 +56,19 @@ git clone <repository-url>
 cd ddd-scaffold
 
 # 2. 启动基础设施（PostgreSQL + Redis）
-docker-compose up -d postgres redis
+docker compose up -d postgres redis
 
-# 3. 运行数据库迁移
+# 3. 生成配置与密钥：迁移与服务启动都要读 APP_JWT_SECRET，缺失会直接失败
 cd backend
+make setup
+
+# 4. 运行数据库迁移
 make migrate up
 
-# 4. 启动 API 服务
+# 5. 启动 API 服务
 make run api
 
-# 5. 访问 Swagger 文档
+# 6. 访问 Swagger 文档
 # http://localhost:8080/swagger/index.html
 ```
 

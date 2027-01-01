@@ -131,9 +131,9 @@ APP_SERVER_TRUSTED_PROXIES=10.0.0.0/8
 # 数据库
 APP_DATABASE_HOST=postgres
 APP_DATABASE_PORT=5432
-APP_DATABASE_USER=ddd_scaffold
+APP_DATABASE_USER=postgres
 APP_DATABASE_PASSWORD=<强密码>
-APP_DATABASE_NAME=ddd_scaffold
+APP_DATABASE_NAME=go_ddd_scaffold
 APP_DATABASE_SSL_MODE=require
 
 # Redis（地址而非 host/port 两段）
@@ -456,13 +456,15 @@ networks:
 | `APP_REDIS_ADDR` | localhost:6379 | Redis 地址（host:port） | 是 |
 | `APP_REDIS_PASSWORD` | - | Redis 密码 | 否 |
 | `APP_ASYNQ_ADDR` | localhost:6379 | 任务队列 Redis 地址 | 是 |
+| `APP_ASYNQ_NAMESPACE` | go_ddd_scaffold | 队列名前缀；api 与 worker 必须同值，多套部署共用一个 Redis 时必须互不相同 | 否 |
 | `APP_JWT_SECRET` | - | JWT 密钥，至少 32 字节且非占位值 | 是 |
 | `APP_JWT_ACCESS_EXPIRE` | 15m | 访问令牌过期时间 | 否 |
 | `APP_JWT_REFRESH_EXPIRE` | 168h | 刷新令牌过期时间（必须大于访问令牌） | 否 |
 | `APP_CORS_ALLOWED_ORIGINS` | http://localhost:3000 | 允许来源，逗号分隔 | 否 |
 | `APP_AUTH_ENFORCE_SESSION_ALIVE` | false | 开启后撤销即刻生效，但 Redis 成为鉴权硬依赖 | 否 |
 | `APP_LOGGER_LEVEL` | info | 日志级别（debug/info/warn/error） | 否 |
-| `APP_LOGGER_FORMAT` | console | 日志格式（json/console） | 否 |
+| `APP_LOGGER_FORMAT` | console | 日志格式：`json` 输出可直接入采集系统（级别字段不含 ANSI 色码），`console` 保留颜色方便本地扫；非法值启动即报错 | 否 |
+| `APP_LOGGER_OUTPUT_PATH` | stdout | `stdout` / `stderr` / 文件路径；容器内保持 stdout，由运行时采集 | 否 |
 
 > 表中未列的键（限流档位、设备上限、邮件模板等）同样遵循 `APP_` + 路径的规则，
 > 完整清单见 `backend/configs/.env.example` 与 `backend/internal/infra/config/config.go` 的 `envBindings`。
@@ -514,6 +516,10 @@ services:
 
 ### 日志收集（生产环境）
 
+接采集系统前先把 `APP_LOGGER_FORMAT=json`：`console` 模式带 ANSI 控制字符，
+不适合入库（`json` 模式逐行可解析且级别字段干净）；`APP_LOGGER_OUTPUT_PATH`
+在容器里保持 `stdout`，由运行时负责落盘与轮转。
+
 使用 ELK Stack 或 Loki：
 
 ```yaml
@@ -533,20 +539,20 @@ services:
 
 ```bash
 # 备份数据库
-docker-compose exec postgres pg_dump -U ddd_scaffold ddd_scaffold > backup_$(date +%Y%m%d_%H%M%S).sql
+docker-compose exec postgres pg_dump -U postgres go_ddd_scaffold > backup_$(date +%Y%m%d_%H%M%S).sql
 
 # 压缩备份
-docker-compose exec postgres pg_dump -U ddd_scaffold ddd_scaffold | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz
+docker-compose exec postgres pg_dump -U postgres go_ddd_scaffold | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz
 ```
 
 ### 数据库恢复
 
 ```bash
 # 恢复数据库
-cat backup_20260408_100000.sql | docker-compose exec -T postgres psql -U ddd_scaffold ddd_scaffold
+cat backup_20260408_100000.sql | docker-compose exec -T postgres psql -U postgres go_ddd_scaffold
 
 # 恢复压缩备份
-gunzip -c backup_20260408_100000.sql.gz | docker-compose exec -T postgres psql -U ddd_scaffold ddd_scaffold
+gunzip -c backup_20260408_100000.sql.gz | docker-compose exec -T postgres psql -U postgres go_ddd_scaffold
 ```
 
 ### 自动备份脚本
@@ -563,7 +569,7 @@ BACKUP_FILE="$BACKUP_DIR/backup_$DATE.sql.gz"
 mkdir -p $BACKUP_DIR
 
 # 执行备份
-docker-compose exec -T postgres pg_dump -U ddd_scaffold ddd_scaffold | gzip > $BACKUP_FILE
+docker-compose exec -T postgres pg_dump -U postgres go_ddd_scaffold | gzip > $BACKUP_FILE
 
 # 删除 7 天前的备份
 find $BACKUP_DIR -name "backup_*.sql.gz" -mtime +7 -delete

@@ -333,7 +333,7 @@ brew services list | grep postgresql
 brew services start postgresql
 
 # 验证连接
-psql -U postgres -d ddd_scaffold -c "SELECT 1;"
+psql -U postgres -d go_ddd_scaffold -c "SELECT 1;"
 ```
 
 ### 问题 2：Redis 连接失败

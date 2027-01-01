@@ -47,13 +47,13 @@ failed to connect to database
 brew services list | grep postgresql
 
 # 2. 检查数据库配置
-cat backend/configs/.env | grep DB_
+cat backend/configs/.env | grep APP_DATABASE_
 
 # 3. 测试数据库连接
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "SELECT 1"
+psql -h localhost -U postgres -d go_ddd_scaffold -c "SELECT 1"
 
 # 4. 检查数据库是否存在
-psql -h localhost -U postgres -c "\l" | grep ddd_scaffold
+psql -h localhost -U postgres -c "\l" | grep go_ddd_scaffold
 ```
 
 **解决方案**：
@@ -62,7 +62,7 @@ psql -h localhost -U postgres -c "\l" | grep ddd_scaffold
 brew services start postgresql
 
 # 创建数据库
-createdb -h localhost -U postgres ddd_scaffold
+createdb -h localhost -U postgres go_ddd_scaffold
 
 # 运行迁移
 cd backend
@@ -163,7 +163,7 @@ go run ./cmd/cli migrate up
 
 ```bash
 # 1. 查看慢查询日志
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "
+psql -h localhost -U postgres -d go_ddd_scaffold -c "
 SELECT query, calls, total_time, mean_time 
 FROM pg_stat_statements 
 ORDER BY mean_time DESC 
@@ -171,7 +171,7 @@ LIMIT 10;
 "
 
 # 2. 查看当前运行的查询
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "
+psql -h localhost -U postgres -d go_ddd_scaffold -c "
 SELECT pid, now() - pg_stat_activity.query_start AS duration, query, state
 FROM pg_stat_activity
 WHERE state != 'idle'
@@ -179,7 +179,7 @@ ORDER BY duration DESC;
 "
 
 # 3. 查看索引使用情况
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "
+psql -h localhost -U postgres -d go_ddd_scaffold -c "
 SELECT schemaname, tablename, indexname, idx_scan
 FROM pg_stat_user_indexes
 ORDER BY idx_scan ASC;
@@ -206,12 +206,12 @@ too many clients already
 **解决方案**：
 ```bash
 # 1. 查看当前连接数
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "
+psql -h localhost -U postgres -d go_ddd_scaffold -c "
 SELECT count(*) FROM pg_stat_activity;
 "
 
 # 2. 查看最大连接数
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "
+psql -h localhost -U postgres -d go_ddd_scaffold -c "
 SHOW max_connections;
 "
 
@@ -507,13 +507,33 @@ ORDER BY created_at DESC LIMIT 10;
 
 ```bash
 docker compose logs --tail=50 worker | grep -E "Asynq|event"   # worker 是否在跑
-# 队列积压 → 消费者没上线（登录失败/锁定/驱逐/角色变更走 critical，其余走 default）
-redis-cli LLEN "asynq:{critical}"
-redis-cli LLEN "asynq:{default}"
+
+# 队列积压 → 消费者没上线（登录失败/锁定/驱逐/角色变更走 critical，其余走 default）。
+# 物理队列名带部署前缀（asynq.namespace，默认 go_ddd_scaffold），照 worker 启动日志
+# 里的 queues= 那行抄，别直接敲 critical
+redis-cli LLEN "asynq:{go_ddd_scaffold:critical}:pending"
+redis-cli LLEN "asynq:{go_ddd_scaffold:default}:pending"
 ```
 
 - **有登录失败但没有锁定记录**：还没达到 `auth.max_failed_attempts`，属正常；
   达到阈值后才会多出一条 `user.account_locked`。
+- **事件入队成功、本库却没有，而另一套环境多出了一条**：同一 Redis 上多套部署
+  共用队列名导致的串台——别人（或你上一个没退干净的进程）的 worker 按它自己的
+  数据库配置把任务消费掉了。asynq 的键形如 `asynq:{<队列名>}:pending`，而 v0.26
+  没有键前缀选项，因此隔离只能落在队列名上，即 `asynq.namespace`。判据两条：
+
+```bash
+# 1. 本部署到底在听哪些队列（worker 启动日志会把物理名打全）
+docker compose logs worker | grep "Asynq server created" | tail -1
+# 2. 同一个 Redis 上有几套前缀在抢同一批任务
+redis-cli --scan --pattern 'asynq:{*' | sed -E 's/asynq:\{([^}:]*).*/\1/' | sort -u
+```
+
+  两边前缀不一致就是配错；一致却仍缺记录，先 `ps` 找有没有上一轮没退干净的
+  api/worker 进程——它们与当前进程同名同前缀，任务会被随机分走。
+- **worker 启动就报 `asynq.queues ...`**：不是回归，是配置校验在拦空队列表、含
+  花括号/空白的队列名、零权重与漏配的队列。asynq 对这些的处理是静默丢弃并
+  回落到不带部署前缀的裸 `default`，不拦住就会变成上面那种串台。
 - **看不到别人的记录**：正常。自持端点会把 `user_id` 覆写成调用者，传参无效；
   管理员跨用户检索请改走 `/api/v1/admin/security-events` 与 `/api/v1/admin/activity-logs`。
 - **角色变更查不到**：同一目标重复设为同一角色不会落审计（幂等短路）；只有真发生
@@ -680,7 +700,7 @@ curl -s http://localhost:8080/metrics > /dev/null && echo "✅" || echo "❌"
 
 # 检查数据库
 echo -n "Database: "
-psql -h localhost -U ddd_scaffold -d ddd_scaffold -c "SELECT 1" > /dev/null 2>&1 && echo "✅" || echo "❌"
+psql -h localhost -U postgres -d go_ddd_scaffold -c "SELECT 1" > /dev/null 2>&1 && echo "✅" || echo "❌"
 
 # 检查 Redis
 echo -n "Redis: "

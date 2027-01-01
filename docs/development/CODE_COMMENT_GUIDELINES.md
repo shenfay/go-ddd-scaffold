@@ -298,11 +298,11 @@ func (s *Service) ProcessOrder(ctx context.Context, orderID string) error {
 ### 5. TODO 和 FIXME 规范
 
 ```go
-// TODO(shenfay): Add rate limiting for login endpoint
-// TODO(shenfay): Implement email verification flow
+// TODO(zhangsan): Add rate limiting for login endpoint
+// TODO(zhangsan): Implement email verification flow
 
-// FIXME(shenfay): Memory leak when connection pool exhausted
-// FIXME(shenfay): Race condition in token refresh logic
+// FIXME(zhangsan): Memory leak when connection pool exhausted
+// FIXME(zhangsan): Race condition in token refresh logic
 ```
 
 **格式**：`// TODO(username): Description`

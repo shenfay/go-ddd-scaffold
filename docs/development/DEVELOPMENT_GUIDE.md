@@ -424,8 +424,9 @@ make db-status
   令牌与会话一律经 `authentication.TokenService` 端口访问。
 - **角色不进 JWT 声明**：授权判定必须实时回查 `users.role`。写进令牌就被冻结成签发时刻的快照，
   被降权的管理员在令牌有效期内仍是管理员，“撤销权限”变成做不到的事。
-- 属主校验不靠“前端不展示入口”：`RequireOwnResource("id", roles)` 是 self-or-admin，
-  传 `nil` 则退化为严格 self-only（未接入 RBAC 的下游保有最紧口径）。
+- 属主校验不靠“前端不展示入口”：`RequireOwnResource(param, roles, denials)` 是 self-or-admin，
+  `roles` 传 `nil` 则退化为严格 self-only（未接入 RBAC 的下游保有最紧口径），
+  `denials` 传 `nil` 只是不记越权审计。
 
 ## 授权（RBAC）接入清单
 
@@ -614,20 +615,26 @@ make swagger gen
 
 ### 日志调试
 
+结构化字段走 `*w` 系列（`Infow`/`Warnw`/`Errorw`）；`Info` 是可变参拼接，
+把键值对传给它只会得出一串拼在一起的话，不会得到字段：
+
 ```go
-// 使用结构化日志
-logger.Info("用户注册成功", 
-    "user_id", user.ID,
-    "email", user.Email,
-    "ip", c.ClientIP(),
+// 结构化日志（字段成对）
+pkglogger.Infow("用户注册成功",
+    "user_id", u.ID.String(),
+    "email", u.Email.String(),
 )
 
-// 错误日志
-logger.Error("创建用户失败",
+// 带链路标识：从 context 取 trace_id，没有则自动省略该字段
+pkglogger.WithTrace(ctx).Warnw("创建用户失败",
     "error", err,
     "email", cmd.Email,
 )
 ```
+
+输出形态由 `logger.format` 与 `logger.output_path` 决定，两者均真实生效：
+`json` 逐行可直接 `jq`（级别字段不含 ANSI 色码），`console` 保留颜色便于本地扫；
+`output_path` 支持 `stdout` / `stderr` / 文件路径，进程退出前靠 `logger.Close()` 落盘。
 
 ### HTTP 请求调试
 
@@ -637,7 +644,7 @@ logger.Error("创建用户失败",
 # 安装 httpie
 brew install httpie
 
-# 发送请求（更友好的输出）
+# 发送请求（更友好的输出；端口跟着 server.port / APP_SERVER_PORT 走）
 http POST http://localhost:8080/api/v1/auth/register \
     email=test@example.com \
     password=Test123456!
@@ -646,11 +653,11 @@ http POST http://localhost:8080/api/v1/auth/register \
 ### 数据库调试
 
 ```bash
-# 连接数据库
-psql -U postgres -d ddd_scaffold
+# 连接数据库（库名即 database.name，默认 go_ddd_scaffold）
+psql -U postgres -d go_ddd_scaffold
 
-# 查看用户表
-SELECT id, email, email_verified, created_at FROM users LIMIT 10;
+# 查看用户表（邮箱存的是小写形态，见迁移 009）
+SELECT id, email, role, email_verified, created_at FROM users LIMIT 10;
 
 # 查看索引使用情况
 EXPLAIN ANALYZE SELECT * FROM users WHERE email = 'test@example.com';
@@ -662,15 +669,23 @@ EXPLAIN ANALYZE SELECT * FROM users WHERE email = 'test@example.com';
 # 连接 Redis
 redis-cli
 
-# 查看所有 Key
-KEYS *
+# 扫描 Key（生产库上别用 KEYS *，会阻塞整个实例）
+SCAN 0 MATCH go_ddd_scaffold:* COUNT 100
 
-# 查看特定 Key
-GET user:session:01JQMXYZ...
+# 业务键统一带 RedisKeyPrefix：user_session:<user-id> 是会话索引（ZSET），
+# device:<session-id> 才是设备会话详情（STRING，JSON）
+ZRANGE "go_ddd_scaffold:user_session:<user-id>" 0 -1
+GET "go_ddd_scaffold:device:<session-id>"
+
+# 队列键带部署前缀（asynq.namespace），完整物理名看 worker 启动日志的 queues=
+LRANGE "asynq:{go_ddd_scaffold:critical}:pending" 0 -1
 
 # 清空数据库（开发环境）
 FLUSHDB
 ```
+
+> 改名时 `RedisKeyPrefix` 与 `AsynqNamespace` 是一体的（前者去尾冒号即后者，
+> 单测会拦住只改一半的情况）；队列前缀还不同时，同 Redis 上的多套部署会互抢任务。
 
 ## 📚 延伸阅读
 

@@ -120,8 +120,10 @@ check_postgresql() {
     # 使用环境变量或默认值
     local db_host="${APP_DATABASE_HOST:-localhost}"
     local db_port="${APP_DATABASE_PORT:-5432}"
-    local db_name="${APP_DATABASE_NAME:-ddd_scaffold}"
-    local db_user="${APP_DATABASE_USER:-shenfay}"
+    local db_name="${APP_DATABASE_NAME:-go_ddd_scaffold}"
+    # 默认值必须与 docker-compose 的 POSTGRES_USER 一致：早前这里写的是
+    # 开发者自己的用户名，下游拿到模板后健康检查必然连不上
+    local db_user="${APP_DATABASE_USER:-postgres}"
     local db_password="${APP_DATABASE_PASSWORD:-postgres}"
     
     # 使用 PGPASSWORD 环境变量传递密码（避免交互式提示）
@@ -420,7 +422,7 @@ main() {
     fi
     
     echo "  💾 PostgreSQL:"
-    echo "     - 连接：localhost:5432 (数据库：ddd_scaffold)"
+    echo "     - 连接：localhost:5432 (数据库：go_ddd_scaffold)"
     echo ""
     
     echo "  🗄️  Redis:"

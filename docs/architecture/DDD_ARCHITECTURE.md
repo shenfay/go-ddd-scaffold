@@ -259,7 +259,9 @@ internal/infra/
 │   ├── service_test.go   # miniredis 覆盖真实键结构与淘汰/过期语义
 │   └── token_codec_test.go
 └── messaging/
-    └── event_bus.go      # 事件总线实现
+    ├── event_bus.go      # TaskPublisher（简化的 Asynq 发布器）
+    ├── bridge.go         # 领域事件 → Asynq 入队
+    └── queue.go          # 物理队列名换算（部署前缀的唯一来源）
 ```
 
 > 仓储端口的唯一来源在领域层（`user.Repository`、`audit.Repository`、`activity.Repository`）；
@@ -421,7 +423,7 @@ func main() {
     
     // 3. 创建进程内事件总线 + 桥接器
     inProcessBus := events.NewInProcessBus()
-    bridge := messaging.NewBridge(asynqClient)
+    bridge := messaging.NewBridge(asynqClient, config.Asynq.Namespace)
     bridge.SubscribeTo(inProcessBus)
     
     // 4. 初始化应用服务（注入 Bus 接口）
@@ -766,10 +768,30 @@ func (l *AuditLogListener) HandleUserRegistered(ctx context.Context, evt events.
 
 // API 端组装（cmd/api/main.go）
 inProcessBus := events.NewInProcessBus()
-bridge := messaging.NewBridge(asynqClient)
+bridge := messaging.NewBridge(asynqClient, cfg.Asynq.Namespace)
 bridge.SubscribeTo(inProcessBus)
 authService := authentication.NewService(userRepo, tokenService, inProcessBus, m)
 ```
+
+### 队列名为什么要带部署前缀
+
+asynq 的 Redis 键形如 `asynq:{<队列名>}:pending`，而它（v0.26）没有键前缀选项，
+所以队列名是唯一能把两套部署隔开的位。物理队列名由 `messaging.PhysicalQueue`
+统一换算（`<asynq.namespace>:<逻辑名>`），生产端与消费端共用：
+
+- API 侧 `bridge` 入队时用物理名；
+- worker 侧 `PhysicalQueues` 把配置里的权重表换成物理名后注册，并把完整名单
+  打进启动日志（`queues=...`）；
+- 两边不一致不会报错，只会让任务在 Redis 里静默积压，因此宁可把名字写进日志
+  也不要让人去猜。
+
+共用一个 Redis 的多套部署（分支、环境、上一轮没退干净的进程）如果前缀相同，
+就会互相消费对方的任务，表现为“事件入队成功、审计却落进了另一个库”。
+
+配错队列名的情形在启动阶段就被 `config.Validate` 拦住：`asynq.namespace` 非空且
+不含花括号/空白，`asynq.queues` 非空、每项名字合法且权重大于 0，并覆盖
+`constants.AllQueues`。这一层守卫不是形式——asynq 对空表、坏名、零权重都是静默
+丢弃后回落到不带前缀的裸 `default` 队列，等于主动放弃隔离。
 
 ## 代码组织
 
@@ -819,7 +841,8 @@ internal/
 │   ├── persistence/           # 数据库与 Redis 连接
 │   └── messaging/             # 消息队列
 │       ├── event_bus.go       # TaskPublisher（简化的 Asynq 发布器）
-│       └── bridge.go          # DomainToIntegrationBridge 桥接器
+│       ├── bridge.go          # DomainToIntegrationBridge 桥接器
+│       └── queue.go           # PhysicalQueue(s)：带部署前缀的物理队列名
 │
 ├── listener/                  # 领域事件监听器
 │   ├── activity_log_listener.go  # 活动日志监听器（同步写 DB）

@@ -1,7 +1,9 @@
 package validation
 
 import (
+	stderrors "errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -49,7 +51,12 @@ func NewValidationError(code string, message string) *errors.AppError {
 	}
 }
 
-// FromGinError 从 Gin 绑定错误创建验证错误
+// FromGinError 从 Gin 绑定错误创建验证错误。
+//
+// 非结构性错误不得回显 err.Error()：JSON 类型错误的原文带着 Go 结构体名与
+// 字段布局（"json: cannot unmarshal number into Go struct field LoginRequest.email"），
+// 等于把内部模型白送给探测者。固定文案进响应体，真实原因附在 AppError.Err
+// 副本链上（json:"-" 不出体），由日志承载。
 func FromGinError(err error) *errors.AppError {
 	if err == nil {
 		return nil
@@ -68,12 +75,24 @@ func FromGinError(err error) *errors.AppError {
 		}
 	}
 
-	// 其他错误
-	return &errors.AppError{
-		Code:       "VALIDATION.INVALID_REQUEST",
-		Message:    err.Error(),
-		HTTPStatus: http.StatusBadRequest,
+	// 请求体超过 MaxBytesReader 上限：这是"太大"而不是"格式错"，
+	// 降级成 400 会让客户端以为重试同一份载荷改改字段就能过
+	var maxBytesErr *http.MaxBytesError
+	if stderrors.As(err, &maxBytesErr) {
+		return errors.NewAppError(
+			errors.ErrCodeSystemPayloadTooLarge,
+			"Request body is too large",
+			http.StatusRequestEntityTooLarge,
+		).WithError(err)
 	}
+
+	// 空请求体：JSON 解码器读到 EOF，是"没带正文"而不是"正文非法"
+	if stderrors.Is(err, io.EOF) {
+		return NewValidationError("INVALID_REQUEST", "Request body is required")
+	}
+
+	// 其余语法/类型错误：固定文案对外，真实原因只进日志
+	return NewValidationError("INVALID_REQUEST", "Request body is not valid JSON").WithError(err)
 }
 
 // formatFieldError 格式化字段错误

@@ -13,7 +13,9 @@ type Metrics struct {
 	HTTPRequestsInFlight prometheus.Gauge
 
 	// 数据库操作指标
-	DBQueryTotal         prometheus.Counter
+	// DBQueryTotal 带 operation/table 标签：与 DBQueryDuration 同一口径，
+	// 否则"哪个表在被打"只能从耗时直方图看出，计数侧丢失维度
+	DBQueryTotal         *prometheus.CounterVec
 	DBQueryDuration      *prometheus.HistogramVec
 	DBConnections        prometheus.Gauge
 	DBConnectionsMax     prometheus.Gauge
@@ -21,7 +23,8 @@ type Metrics struct {
 	DBSlowQueriesTotal   prometheus.Counter
 
 	// Redis 操作指标
-	RedisCommandTotal      prometheus.Counter
+	// RedisCommandTotal 带 command 标签，与 RedisCommandDuration 对齐
+	RedisCommandTotal      *prometheus.CounterVec
 	RedisCommandDuration   *prometheus.HistogramVec
 	RedisConnectionsActive prometheus.Gauge
 	RedisMemoryUsed        prometheus.Gauge
@@ -35,11 +38,15 @@ type Metrics struct {
 	AsynqRetryTotal     *prometheus.CounterVec
 
 	// 认证相关指标
-	AuthAttemptsTotal   *prometheus.CounterVec
-	AuthSuccessTotal    *prometheus.CounterVec
-	AuthFailureTotal    *prometheus.CounterVec
-	ActiveUsers         prometheus.Gauge
-	TokenRefreshesTotal prometheus.Counter
+	AuthAttemptsTotal *prometheus.CounterVec
+	AuthSuccessTotal  *prometheus.CounterVec
+	AuthFailureTotal  *prometheus.CounterVec
+	// AuthSessionLostTotal 记录"凭证已消费但新会话签发失败"的登出事件：
+	// 刷新链路先原子消费旧令牌再签发，签发失败会把会话永久抹掉，
+	// 没有这个计数器时"基础设施抖动放大成批量登出"只能靠翻日志发现
+	AuthSessionLostTotal *prometheus.CounterVec
+	ActiveUsers          prometheus.Gauge
+	TokenRefreshesTotal  prometheus.Counter
 
 	// 业务指标
 	UserRegistrationsTotal prometheus.Counter
@@ -73,11 +80,12 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 		),
 
 		// 数据库操作指标
-		DBQueryTotal: promauto.With(registry).NewCounter(
+		DBQueryTotal: promauto.With(registry).NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "db_queries_total",
 				Help: "Total number of database queries",
 			},
+			[]string{"operation", "table"},
 		),
 		DBQueryDuration: promauto.With(registry).NewHistogramVec(
 			prometheus.HistogramOpts{
@@ -115,11 +123,12 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 		),
 
 		// Redis 操作指标
-		RedisCommandTotal: promauto.With(registry).NewCounter(
+		RedisCommandTotal: promauto.With(registry).NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "redis_commands_total",
 				Help: "Total number of Redis commands",
 			},
+			[]string{"command"},
 		),
 		RedisCommandDuration: promauto.With(registry).NewHistogramVec(
 			prometheus.HistogramOpts{
@@ -208,6 +217,13 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 			},
 			[]string{"type", "reason"},
 		),
+		AuthSessionLostTotal: promauto.With(registry).NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "auth_session_lost_total",
+				Help: "Total number of sessions dropped because token issuance failed after the old credential was consumed",
+			},
+			[]string{"op"},
+		),
 		ActiveUsers: promauto.With(registry).NewGauge(
 			prometheus.GaugeOpts{
 				Name: "active_users",
@@ -249,9 +265,12 @@ func (m *Metrics) ObserveHTTPDuration(method, path, status string, duration floa
 	m.HTTPRequestDuration.WithLabelValues(method, path, status).Observe(duration)
 }
 
-// IncDBQuery 增加数据库查询计数
+// IncDBQuery 增加数据库查询计数。
+//
+// 标签必须落下去：早先本方法收了 operation/table 却只调 .Inc()（无标签 Counter），
+// 参数被静丢掉，面板上看不出是哪张表在被反复扫。
 func (m *Metrics) IncDBQuery(operation, table string) {
-	m.DBQueryTotal.Inc()
+	m.DBQueryTotal.WithLabelValues(operation, table).Inc()
 }
 
 // ObserveDBQueryDuration 记录数据库查询耗时
@@ -274,9 +293,9 @@ func (m *Metrics) ObserveDBConnectionWaitTime(duration float64) {
 	m.DBConnectionWaitTime.WithLabelValues().Observe(duration)
 }
 
-// IncRedisCommand 增加 Redis 命令计数
+// IncRedisCommand 增加 Redis 命令计数（带 command 标签，与耗时直方图同一口径）
 func (m *Metrics) IncRedisCommand(command string) {
-	m.RedisCommandTotal.Inc()
+	m.RedisCommandTotal.WithLabelValues(command).Inc()
 }
 
 // ObserveRedisCommandDuration 记录 Redis 命令耗时
@@ -337,6 +356,12 @@ func (m *Metrics) IncAuthSuccess(authType string) {
 // IncAuthFailure 记录认证失败
 func (m *Metrics) IncAuthFailure(authType, reason string) {
 	m.AuthFailureTotal.WithLabelValues(authType, reason).Inc()
+}
+
+// IncAuthSessionLost 记录一次"旧凭证已消费、新令牌签发失败"导致的登出，
+// op 取发生失败的链路名（如 refresh），供看板按操作聚合
+func (m *Metrics) IncAuthSessionLost(op string) {
+	m.AuthSessionLostTotal.WithLabelValues(op).Inc()
 }
 
 // IncUserRegistration 增加用户注册计数

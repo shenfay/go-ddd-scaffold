@@ -1,9 +1,19 @@
 package errors
 
 import (
+	stderrors "errors"
 	"fmt"
 	"net/http"
 )
+
+// ErrMissingActor 需要操作者身份的调用未提供身份。
+//
+// 拦的不是客户端输入，而是服务端装配缺陷：这类调用（管理端建号、角色变更、
+// 安全事件检索等）都发生在鉴权之后，拿不到 actor 只可能是调用方忘了把已认证
+// 身份传下来。定义在本包而不是各应用服务各自 var，是为了让全仓只有一条哨兵：
+// 分散定义后 errors.Is 会在"看起来同类"的两个错误上静默返回 false，
+// 接入层的 4xx/5xx 分流也就跟着失效。各应用服务请以别名形式复用。
+var ErrMissingActor = stderrors.New("operation actor is required")
 
 // AppError 应用层标准错误结构（所有领域共享）
 // 示例：
@@ -34,16 +44,26 @@ func (e *AppError) Unwrap() error {
 	return e.Err
 }
 
-// WithError 设置内部错误（链式调用）
+// WithError 返回一个带内部错误的新 AppError（链式调用）。
+//
+// 必须返回副本而不是就地改写：pkg/errors/{auth,user,security} 里的包级 var 都是
+// 进程级单例，多个 goroutine 共享同一份字段。下游一旦在请求路径上写它们，
+// 轻则把 A 请求的 cause 串到 B 请求的响应里，重则在 race detector 下直接报竞态。
+// 调用方因此必须接收返回值：`err.WithError(x)` 单独一句会丢掉这次装饰。
 func (e *AppError) WithError(err error) *AppError {
-	e.Err = err
-	return e
+	cp := *e
+	cp.Err = err
+	return &cp
 }
 
-// WithMetadata 设置元数据（链式调用）
+// WithMetadata 返回一个带元数据的新 AppError（链式调用）。
+//
+// 与 WithError 同理：浅拷贝足够隔离单例自身的标量字段，调用方不得再向
+// Metadata 指向的可变对象里写入共享状态。
 func (e *AppError) WithMetadata(metadata interface{}) *AppError {
-	e.Metadata = metadata
-	return e
+	cp := *e
+	cp.Metadata = metadata
+	return &cp
 }
 
 // NewAppError 创建应用层错误

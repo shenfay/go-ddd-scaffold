@@ -24,6 +24,11 @@ const (
 	ErrCodeAuthTokenExpired       = "AUTH.TOKEN_EXPIRED"
 	ErrCodeAuthTokenRevoked       = "AUTH.TOKEN_REVOKED"
 	ErrCodeAuthAccountLocked      = "AUTH.ACCOUNT_LOCKED"
+	// ErrCodeAuthSessionUnavailable 账号已可用，但会话签发失败（服务侧依赖不可用）。
+	//
+	// 与 INVALID_CREDENTIALS 的区别是归责方向：前者是用户输错了，后者是服务端没能把
+	// 一次合法登录走完。混在一起会让客户端以为凭证有问题而反复重试登录表单。
+	ErrCodeAuthSessionUnavailable = "AUTH.SESSION_UNAVAILABLE"
 )
 
 // 用户域错误码 (USER.*)

@@ -29,3 +29,16 @@ func ParseRFC3339(s string) (time.Time, error) {
 func FormatRFC3339(t time.Time) string {
 	return carbon.CreateFromStdTime(t).ToRfc3339String()
 }
+
+// FormatRFC3339Optional 把可空时间转成 RFC3339 字符串；nil 转为空串，
+// 配合 DTO 上的 omitempty 直接省略字段。
+//
+// 放在 pkg/utils 而非各 app 包私有：全仓对外时间字段只该有一种形状
+// （秒级 RFC3339 字符串），两套 helper 早晚漂移成双格式契约。
+func FormatRFC3339Optional(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+
+	return FormatRFC3339(*t)
+}

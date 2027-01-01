@@ -623,6 +623,5 @@ services:
 
 ## 📚 延伸阅读
 
-- [监控配置](MONITORING_SETUP.md) - Prometheus + Grafana 配置
-- [生产检查清单](PRODUCTION_CHECKLIST.md) - 上线前检查
+- [监控配置指南](../operations/MONITORING_SETUP.md) - Prometheus + Grafana 配置
 - [故障排查](../operations/TROUBLESHOOTING.md) - 常见问题解决

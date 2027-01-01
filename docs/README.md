@@ -10,7 +10,7 @@
 ### 🏗️ 架构设计
 - [DDD 架构设计](architecture/DDD_ARCHITECTURE.md) - 架构理念与分层设计
 - [领域模型](architecture/DOMAIN_MODEL.md) - 聚合根、实体、值对象
-- [架构重构规范](architecture/ARCHITECTURE_REFACTORING_SPEC_V2.md) - 重构历史与规范
+- [模板项目改造记录](architecture/模板项目改造记录.md) - 各批次改了什么、为什么这么改
 
 ### 🗄️ 数据库
 - [数据库设计](database/SCHEMA_DESIGN.md) - 表结构与 ER 图

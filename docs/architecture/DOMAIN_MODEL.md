@@ -21,17 +21,19 @@ graph TB
         User[User 聚合根]
         Email[Email 值对象]
         Password[Password 值对象]
+        Role[Role 值对象]
         
         User --> Email
         User --> Password
+        User --> Role
         
         UserRegistered[UserRegistered 事件]
         UserLoggedIn[UserLoggedIn 事件]
-        PasswordChanged[PasswordChanged 事件]
+        UserRoleChanged[UserRoleChanged 事件]
         
         User -.发布.-> UserRegistered
         User -.发布.-> UserLoggedIn
-        User -.发布.-> PasswordChanged
+        User -.发布.-> UserRoleChanged
     end
     
     subgraph LogContext["日志上下文 (Log Bounded Context)"]
@@ -55,6 +57,7 @@ graph TB
 - 管理用户身份和凭据
 - 控制账户生命周期（创建、登录、锁定）
 - 维护邮箱验证状态
+- 承载授权角色（`user` / `admin`）并保证角色变更可回溯
 - 跟踪登录尝试
 
 **代码位置**：`internal/domain/user/entity.go`
@@ -67,8 +70,9 @@ graph TB
 | `Email` | string | 用户邮箱 | 唯一，格式有效 |
 | `Password` | string | 密码哈希（bcrypt） | 强度符合要求 |
 | `EmailVerified` | bool | 邮箱验证状态 | - |
-| `Locked` | bool | 账户锁定状态 | 失败≥5次自动锁定 |
-| `FailedAttempts` | int | 连续失败次数 | 0-5 范围 |
+| `Role` | Role | 授权角色，默认 `user` | 取值必须落在枚举内 |
+| `Locked` | bool | 管理员强制锁定开关 | 连续失败不写这一列，写 `LockedUntil` |
+| `FailedAttempts` | int | 连续失败次数 | 登录成功后归零 |
 | `LastLoginAt` | *time.Time | 最后登录时间 | 可为空 |
 | `CreatedAt` | time.Time | 创建时间 | 不可变 |
 | `UpdatedAt` | time.Time | 更新时间 | 自动更新 |
@@ -77,37 +81,32 @@ graph TB
 
 ```go
 // NewUser 创建新用户
-// 
+//
 // 不变量检查：
-// 1. 邮箱格式必须有效
-// 2. 密码强度必须符合要求（8-72字符，包含大小写和数字）
+// 1. 邮箱格式必须有效（域名小写、本地部分按 RFC 保留大小写）
+// 2. 密码强度必须符合要求，规则集中在 ValidatePassword 一处
 // 3. 密码自动加密（bcrypt）
+// 4. 新账号恒为最小权限角色，提权必须走 GrantRole + 审计链路
 func NewUser(email, password string) (*User, error) {
-    // 验证邮箱
-    if !isValidEmail(email) {
-        return nil, ErrInvalidEmail
-    }
-    
-    // 验证密码强度
-    if len(password) < 8 || len(password) > 72 {
-        return nil, ErrWeakPassword
-    }
-    
-    // 加密密码
-    hashedPassword, err := bcrypt.GenerateFromPassword(
-        []byte(password), bcrypt.DefaultCost)
+    normalizedEmail, err := ValidateEmail(email)
     if err != nil {
         return nil, err
     }
-    
-    now := time.Now()
+
+    hashedPassword, err := HashPassword(password)
+    if err != nil {
+        return nil, err
+    }
+
+    now := utils.Now()
     return &User{
-        ID:             generateULID(),
-        Email:          strings.ToLower(email),
-        Password:       string(hashedPassword),
+        ID:             utils.GenerateID(),
+        Email:          normalizedEmail,
+        Password:       hashedPassword,
         EmailVerified:  false,
         Locked:         false,
         FailedAttempts: 0,
+        Role:           RoleUser,
         CreatedAt:      now,
         UpdatedAt:      now,
     }, nil
@@ -134,22 +133,29 @@ func (u *User) VerifyPassword(password string) bool {
 ##### 2. 记录登录失败
 
 ```go
-// RecordFailedLogin 记录登录失败
-func (u *User) RecordFailedLogin() {
-    u.FailedAttempts++
-    
-    // 失败 5 次自动锁定
-    if u.FailedAttempts >= 5 {
-        u.Locked = true
+// IncrementFailedAttempts 增加失败尝试次数；达阈时写入临时锁定截止时间
+func (u *User) IncrementFailedAttempts(maxAttempts int, lockoutDuration time.Duration) {
+    if maxAttempts <= 0 {
+        maxAttempts = DefaultMaxFailedAttempts
     }
-    
-    u.UpdatedAt = time.Now()
+
+    u.FailedAttempts++
+    u.UpdatedAt = utils.Now()
+
+    if u.FailedAttempts >= maxAttempts {
+        if lockoutDuration <= 0 {
+            lockoutDuration = DefaultLockoutDuration
+        }
+        until := u.UpdatedAt.Add(lockoutDuration)
+        u.LockedUntil = &until
+    }
 }
 ```
 
 **业务规则**：
-- 连续失败次数 +1
-- 达到 5 次自动锁定账户
+- 连续失败次数 +1，阈值由配置传入（0 或负值回落领域默认值，而不是“永不锁定”）
+- 达阈只写 `LockedUntil`，**不动 `Locked`**：后者是管理员强制锁定开关，
+  临时锁定到期应能自动失效，而强制锁定必须等人解除
 - 更新时间戳
 
 ##### 3. 重置登录失败
@@ -171,15 +177,21 @@ func (u *User) ResetFailedAttempts() {
 ##### 4. 检查账户锁定
 
 ```go
-// IsLocked 检查账户是否被锁定
+// IsLocked 检查账户是否被锁定（强制锁定 或 临时锁定未到期）
 func (u *User) IsLocked() bool {
-    return u.Locked
+    if u.Locked {
+        return true
+    }
+    return u.LockedUntil != nil && utils.Now().Before(*u.LockedUntil)
 }
 ```
 
 **使用场景**：
 - 登录前检查
 - 阻止已锁定账户登录
+
+临时锁定靠“读时比时间”生效，不需要定时任务回写数据库；`LockedUntil` 一旦过期，
+下一次读取自然就不再算作锁定。
 
 ##### 5. 更新密码
 
@@ -222,6 +234,32 @@ func (u *User) VerifyEmail() {
 
 **使用场景**：
 - 用户点击邮箱验证链接后调用
+
+##### 7. 变更角色
+
+```go
+// GrantRole 变更授权角色，返回 changed 表示是否真的发生了变化
+func (u *User) GrantRole(role Role) (changed bool, err error) {
+    if !role.Valid() {
+        return false, validationErr.NewValidationError("ROLE_INVALID", ...)
+    }
+    if u.Role == role {
+        return false, nil // 同值变更：不落库、不发事件
+    }
+
+    u.Role = role
+    u.UpdatedAt = utils.Now()
+
+    return true, nil
+}
+```
+
+**业务规则**：
+- 非法角色直接拒绝，不留“未知角色按普通用户处理”的降级路径
+- 返回 `changed` 而不是只返回 `error`：同值变更若也发事件，
+  审计表会被幂等重试灌满假的角色变更
+- “不能降掉最后一个 admin”需要全表计数，超出单个聚合能看见的范围，
+  因此该守卫放在应用层 `Service.SetUserRole`，实体只负责单次变更的合法性
 
 ## 审计与活动日志聚合（append-only）
 
@@ -308,16 +346,19 @@ type Repository interface {
 
 ### 对外端点
 
-只开放自持范围（批次 6 RBAC 落地后才新增跨用户的 `/admin/audit-logs`）：
+只开放两类范围，越权判定分别落在不同层（批次 6 RBAC 已落地）：
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/v1/auth/security-events` | 当前用户的登录、登录失败、账号锁定、会话驱逐、资料更新 |
+| GET | `/api/v1/auth/security-events` | 当前用户的登录、登录失败、账号锁定、会话驱逐、资料更新、角色变更 |
 | GET | `/api/v1/auth/activity-logs` | 当前用户的注册、登录、登出、令牌刷新 |
+| GET | `/api/v1/admin/security-events` | 管理员跨用户检索安全事件，可带 `user_id` |
+| GET | `/api/v1/admin/activity-logs` | 管理员跨用户检索活动轨迹，可带 `user_id` |
 
-越权判断只发生在 `internal/app/auditlog` 一处：`QueryService` 用调用者身份**覆写**
-`q.UserID`，并在身份为空时显式返回 `ErrMissingActor`。“忘记传用户”曾经表现为恒空列表
-配 200，监控与日志里完全不显形，因此宁可报错也不返回一个看起来正常的空结果。
+越权判断只发生在 `internal/app/auditlog` 一处：自持查询用调用者身份**覆写** `q.UserID`，
+管理员查询（`ListSecurityEventsForAdmin` / `ListActivityLogsForAdmin`）**不覆写**，
+两者身份为空时都显式返回 `ErrMissingActor`。“忘记传用户”曾经表现为恒空列表配 200，
+监控与日志里完全不显形，因此宁可报错也不返回一个看起来正常的空结果。
 
 ## 值对象设计
 
@@ -326,48 +367,57 @@ type Repository interface {
 **代码位置**：`internal/domain/user/value_objects.go`
 
 ```go
-// Email 邮箱值对象
-type Email struct {
-    value string
-}
-
-// NewEmail 创建并验证邮箱值对象
-func NewEmail(email string) (*Email, error) {
-    // 验证邮箱格式
-    if !isValidEmailFormat(email) {
-        return nil, ErrInvalidEmailFormat
+// ValidateEmail 验证并规范化邮箱（两侧去空白）
+func ValidateEmail(email string) (string, error) {
+    trimmed := strings.TrimSpace(email)
+    if trimmed == "" {
+        return "", validationErr.NewValidationError("EMAIL_REQUIRED", "Email is required")
     }
-    
-    // 统一转为小写
-    return &Email{
-        value: strings.ToLower(email),
-    }, nil
-}
+    if len(trimmed) > MaxEmailLength {
+        return "", validationErr.NewValidationError("EMAIL_TOO_LONG", "Email is too long")
+    }
 
-// String 返回邮箱字符串
-func (e *Email) String() string {
-    return e.value
-}
+    addr, err := mail.ParseAddress(trimmed)
+    if err != nil {
+        return "", validationErr.NewValidationError("EMAIL_INVALID", "Email format is invalid")
+    }
 
-// Equals 比较两个邮箱是否相同
-func (e *Email) Equals(other *Email) bool {
-    return e.value == other.value
+    // 本地部分保留大小写，域名部分按 RFC 5321 视为大小写无关
+    at := strings.LastIndex(addr.Address, "@")
+    return addr.Address[:at] + "@" + strings.ToLower(addr.Address[at+1:]), nil
 }
 ```
 
-**值对象特征**：
-- ✅ 不可变（创建后不能修改）
-- ✅ 通过值相等（而非引用）
-- ✅ 自我验证（创建时验证格式）
-- ✅ 无副作用
+**为什么不做成 `Email` 包装类型**：实体上的 `Email` 仍是 `string`。一个只带
+`String()/Equals()` 的包装层没有行为收益，却会迫使仓储与 DTO 在每一处多一次拆装；
+真正需要收敛的是“校验 + 归一化”这条规则，它已经是唯一的包级函数，
+注册与登录都走它，因此不存在两条路径各自归一、结果不一致的风险。
+
+**约束特征**：
+- ✅ 自我验证（格式、长度、非空一次完成）
+- ✅ 无副作用（不修正到“看起来能过”的另一个值）
+- ✅ 错误码细分（`EMAIL_REQUIRED` / `EMAIL_TOO_LONG` / `EMAIL_INVALID`）
 
 **使用示例**：
 ```go
-email1, _ := NewEmail("User@Example.COM")
-email2, _ := NewEmail("user@example.com")
+e1, _ := ValidateEmail("Info@Example.COM")
+e2, _ := ValidateEmail("  info@example.com ")
+// e1 == e2 == "info@example.com"：去首尾空白 + 整体小写
 
-fmt.Println(email1.Equals(email2)) // true（不区分大小写）
+n1, _ := ValidateEmail("New@Example.com")
+n2, _ := ValidateEmail("new@example.com")
+// n1 == n2 == "new@example.com"：大小写变体归一到同一个账号
 ```
+
+> **对 RFC 5321 的有意偏离**：该规范只把域名定为大小写无关，本地部分严格来说可区分。
+> 但主流邮件服务商（Google / Microsoft / Yahoo）均把完整地址当作不区分大小写处理，
+> 严格区分只会造成两类损害：可用性（同一邮箱的两种写法登不进去）与安全
+> （同一 mailbox 能在本系统占两个账号，提权、试用额度、封禁与审计主体全部对不上）。
+>
+> 代价是邮箱不再能区分大小写账号——这与现实世界一致，且存量大写本地部分已由
+> 迁移 `009` 归一；真出现大小写变体共存的脏数据，那一行会被迁移跳过并保留原值，
+> 需人工合并（否则撞上 UNIQUE 会让迁移整体失败）。下游若确有区分需求，
+> 改动点集中在 `ValidateEmail` 一处，同时需反向执行 `009` 并重审唯一索引口径。
 
 ### 2. Password 值对象
 
@@ -430,6 +480,39 @@ func validatePasswordStrength(password string) error {
     return nil
 }
 ```
+
+### 3. Role 值对象
+
+**代码位置**：`internal/domain/user/role.go`
+
+```go
+type Role string
+
+const (
+    RoleUser  Role = "user"  // 默认角色，只能访问自持资源
+    RoleAdmin Role = "admin" // 可跨用户检索安全事件、执行角色变更
+)
+
+func (r Role) Valid() bool   { return r == RoleUser || r == RoleAdmin }
+func (r Role) String() string { return string(r) }
+func (r Role) IsAdmin() bool  { return r == RoleAdmin }
+
+// ParseRole 两侧去空白、大小写无关；非法取值返回校验错误
+func ParseRole(raw string) (Role, error)
+```
+
+**为什么只做两级而不做 role-permission 关联表**：权限表一旦落地就连带需要权限缓存、
+变更失效与管理界面，那是业务系统的决定，不该由脚手架替下游预设。这里的价值在于把
+“是不是管理员”这个判定收敛到值对象，将来扩到多角色时只改枚举与判定方法，
+端点与中间件不必重写。
+
+**两个容易写错的点**：
+
+- `IsAdmin()` 对空角色返回 `false`（默认拒绝）。未执行迁移的旧行、反序列化缺字段
+  都会得到空角色，若空值被归一成 `admin`，一次字段丢失就把普通请求升格成了管理员请求。
+- `ParseRole()` 刻意不做“空串默认 user”的隐式转换。那会让拼错的 `role=admib`
+  静默变成一个普通用户，调用方以为授予了权限却什么也没发生——这类静默失败比显式报错难查。
+  需要“不过滤”语义的调用方（如 `GET /admin/users?role=`）必须自己先判空，而不是依赖解析回落。
 
 ## 领域事件
 
@@ -706,6 +789,32 @@ func (e *UserProfileUpdated) OccurredAt() time.Time { return e.Timestamp }
 **触发时机**：
 - 用户更新资料信息
 
+#### 9. UserRoleChanged（授权角色变更）
+
+```go
+type UserRoleChanged struct {
+    UserID    string    `json:"user_id"`
+    Email     string    `json:"email"`
+    ActorID   string    `json:"actor_id"`  // 执行变更的管理员
+    From      string    `json:"from"`
+    To        string    `json:"to"`
+    Timestamp time.Time `json:"timestamp"`
+}
+
+// 角色以字符串落载荷，避免下游反序列化时依赖领域类型
+func NewUserRoleChangedEvent(userID, email, actorID string, from, to Role) *UserRoleChanged
+```
+
+**触发时机**：
+- 管理员通过 `PATCH /api/v1/admin/users/:id/role` 真的改变了目标角色（同值变更不发）
+
+**设计要点**：
+- `ActorID` 与 `From`/`To` 缺一不可：只有目标用户 ID 的记录无法回答“是谁提的权”，
+  而管理员提权是横向移动链路上最值得回溯的一步
+- `From` 必须在 `GrantRole` **之前**捕获。变更后重读 `target.Role` 会得到 `From == To`
+  的自环记录，恰好把审计唯一关心的“从哪来”丢掉
+- 入 `critical` 队列，审计记录状态为 `SUCCESS`，`metadata` 携带 `actor_id/from/to`
+
 ### 事件常量（类型化）
 
 **代码位置**：`pkg/constants/constants.go`
@@ -723,7 +832,9 @@ const (
     EventUserTokenRefreshed EventName = "user.token_refreshed"
     // 会话超限驱逐：旧设备被强制下线
     EventUserDeviceSessionsEvicted EventName = "user.device_sessions_evicted"
-    EventUserProfileUpdated EventName = "user.profile_updated"
+    EventUserProfileUpdated        EventName = "user.profile_updated"
+    // 授权角色变更：仅真变更时发出，载荷带执行者与变更前后的角色
+    EventUserRoleChanged EventName = "user.role_changed"
 )
 ```
 
@@ -739,39 +850,54 @@ const (
 | `user.registered` | UserRegistered | 用户注册 | ActivityLog | default |
 | `user.logged_in` | UserLoggedIn | 用户登录 | AuditLog, ActivityLog | default |
 | `user.logged_out` | UserLoggedOut | 单设备登出 / 全端下线 | ActivityLog | default |
-| `user.login_failed` | LoginFailed | 登录失败（密码错、锁定中、邮箱非法） | AuditLog | critical |
+| `user.login_failed` | LoginFailed | 登录失败（密码错、锁定中、邮箱不存在） | AuditLog | critical |
 | `user.account_locked` | AccountLocked | 连续失败达阈值触发临时锁定 | AuditLog, Email（待实现） | critical |
 | `user.token_refreshed` | TokenRefreshed | Token 轮换 | ActivityLog | default |
 | `user.device_sessions_evicted` | DeviceSessionsEvicted | 会话数超限淘汰最旧设备 | AuditLog | critical |
 | `user.profile_updated` | UserProfileUpdated | 资料（含邮箱）更新 | AuditLog | default |
+| `user.role_changed` | UserRoleChanged | 管理员提权/降权（同值变更不发） | AuditLog | critical |
+
+`user.login_failed` 的三种 `reason` 对外不区分、对内必须区分：邮箱不存在时仍返回与密码错误
+相同的文案与状态码（不泄露账号存在性），但审计侧记下 `unknown_email`——对不存在账号的
+定向爆破是攻击面探测的第一手证据。载荷里的 `UserID` 在这种场景下**故意留空**：
+一次未命中的尝试不该伪造一个用户身份，`audit_logs.user_id` 为 NOT NULL 但允许空串且无外键。
 
 ## 仓储接口
 
 **代码位置**：`internal/domain/user/repository.go`
 
 ```go
+// UserQuery 管理员侧的用户检索条件，分页口径与 audit.Query 共用 domain/shared
+type UserQuery struct {
+    Role Role         // 为空表示不按角色过滤；取值非法由 Normalize 报错而非静默忽略
+    Page shared.Page
+}
+
+func (q UserQuery) Normalize() (UserQuery, error)
+
 // UserRepository 用户仓储接口
-// 
-// 定义领域层需要的持久化操作
-// 由基础设施层实现
+//
+// 写入方法只保留职责不重叠的三个：Create 新增、Update 整行更新、UpdateRole 单列更新。
+// 早先还有个 Save 试图一口吃掉"先查再决定建还是改"，结果是每次写入多一个 SELECT，
+// 且调用方无从表达自己到底在建号还是在改档，因此随三个调用点一起收敛到显式方法。
 type UserRepository interface {
-    // FindByID 根据 ID 查找用户
-    FindByID(ctx context.Context, id string) (*User, error)
-    
-    // FindByEmail 根据邮箱查找用户
-    FindByEmail(ctx context.Context, email string) (*User, error)
-    
-    // Create 创建用户
+    // Create 新增。邮箱已被占用时应返回 ErrEmailAlreadyExists，
+    // 而不是把唯一索引冲突原样抛出去（那会落到 500）
     Create(ctx context.Context, user *User) error
-    
-    // Update 更新用户
+    FindByID(ctx context.Context, id string) (*User, error)
+    FindByEmail(ctx context.Context, email string) (*User, error)
+    // 错误必须随结果一起返回：吞掉它会把查重当成“邮箱未被占用”，
+    // 于是本应返回 409 的重复注册变成撞唯一索引的 500
+    ExistsByEmail(ctx context.Context, email string) (bool, error)
     Update(ctx context.Context, user *User) error
-    
-    // Delete 删除用户
-    Delete(ctx context.Context, id string) error
-    
-    // ExistsByEmail 检查邮箱是否已存在
-    ExistsByEmail(ctx context.Context, email string) bool
+    // UpdateRole 只写 role + updated_at 两列。单列写而不是整行回写，是为了避开
+    // 一类隐蔽的权限回升：并发登录正在推进 failed_attempts / locked_until 时，
+    // 一次基于旧快照的整行 UPDATE 会把它们抹回读取时的值，被锁定的账号因此重登
+    UpdateRole(ctx context.Context, userID string, role Role) error
+    // List 返回当页数据与满足条件的总数（不受 limit 影响）
+    List(ctx context.Context, q UserQuery) ([]*User, int64, error)
+    // CountByRole 的唯一职责是把“系统里再无管理员”这条死路拦住
+    CountByRole(ctx context.Context, role Role) (int64, error)
 }
 ```
 
@@ -857,8 +983,10 @@ User（聚合根）
 **User 聚合的不变量**：
 1. 邮箱格式必须有效
 2. 密码必须是 bcrypt 哈希
-3. 失败次数不能超过 5 次（超过则锁定）
+3. 临时锁定由 `LockedUntil` 承载（阈值可配），`Locked` 只表示管理员强制锁定
 4. ID 和创建时间不可变
+5. 角色取值必须落在 `user` / `admin` 枚举内，不接受“未知角色当普通用户”降级
+6. 角色变更必须产生可回溯的审计（执行者 + 变更前后的值），同值变更不留痕
 
 **代码实现**：
 ```go
@@ -966,5 +1094,5 @@ type User struct {
 ## 📚 延伸阅读
 
 - [DDD 架构设计](DDD_ARCHITECTURE.md) - 架构分层和依赖规则
-- [事件风暴文档](EVENT_STORMING.md) - 领域事件设计过程
+- [模板项目改造记录](模板项目改造记录.md) - 领域规则为何这样定（邮箱大小写、角色单列更新等）
 - [数据库设计](../database/SCHEMA_DESIGN.md) - 聚合到表的映射

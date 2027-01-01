@@ -11,6 +11,7 @@
 - [应用层设计](#应用层设计)
 - [基础设施层设计](#基础设施层设计)
 - [传输层设计](#传输层设计)
+- [授权设计（最小 RBAC）](#授权设计最小-rbac)
 - [事件驱动架构](#事件驱动架构)
 - [代码组织](#代码组织)
 
@@ -325,16 +326,27 @@ func (r *UserRepository) FindByID(ctx context.Context, id string) (*user.User, e
 **示例**：
 ```
 internal/transport/
-└── http/
-    ├── handlers/
-    │   ├── auth.go         # 认证 Handler
-    │   └── user.go         # 用户 Handler
-    ├── middleware/
-    │   ├── auth.go         # JWT 认证中间件
-    │   ├── trace_id.go     # Trace ID 中间件
-    │   └── error.go        # 错误处理中间件
-    └── response/
-        └── response.go     # 响应辅助函数
+├── http/
+│   ├── handlers/
+│   │   ├── auth.go         # 认证 Handler
+│   │   ├── audit_log.go    # 安全事件 / 活动轨迹查询（自持 + 管理员）
+│   │   └── user.go         # AdminUserHandler，仅管理员侧能力
+│   ├── middleware/
+│   │   ├── auth.go         # JWT 认证中间件（只回答“你是谁”）
+│   │   ├── ownership.go    # RequireOwnResource / RequireAdmin + RoleProvider / AccessDeniedRecorder 端口
+│   │   ├── cors.go         # 显式白名单，不用 * 通配
+│   │   ├── ratelimit.go    # 令牌桶限流
+│   │   ├── security.go     # 安全响应头 / Body 大小限制
+│   │   ├── prometheus.go   # 指标采集
+│   │   ├── trace_id.go     # Trace ID 中间件
+│   │   ├── swagger.go      # 文档挂载
+│   │   └── error.go        # 错误处理中间件
+│   ├── middleware.go       # 全局中间件装配
+│   ├── router.go           # 路由集中注册（含 /admin 组与 requireAdminDeps 装配守卫）
+│   └── response/
+│       └── response.go     # 统一响应格式
+└── worker/                 # 异步任务（Worker 进程）
+    └── server.go           # Asynq 服务器封装与事件路由绑定
 ```
 
 **代码示例**：
@@ -388,6 +400,12 @@ graph LR
 3. ✅ 基础设施层 → 领域层（实现接口）
 4. ❌ 领域层不依赖任何外层
 
+**端口定义在消费方**：`RoleProvider` 声明在 `transport/http/middleware/ownership.go`，
+由 `app/user.Service` 实现。中间件因此不必 import `domain/user`，应用层也不必
+为了一个授权判定去依赖 HTTP 类型。同理，`TokenService` 端口在 `app/authentication`，
+实现在 `infra/auth`——`internal/app/**` 不得 import `redis`/`jwt` 是这条规则的机械化守卫，
+由批次 5 的验收脚本以 `go list -deps` 校验。
+
 ### 依赖注入
 
 ```go
@@ -411,9 +429,20 @@ func main() {
     
     // 5. 初始化 Handler（注入应用服务）
     authHandler := handlers.NewAuthHandler(authService)
-    
-    // 6. 注册路由
-    router := transport.NewRouter(authHandler)
+    userHandler := handlers.NewAdminUserHandler(userService)
+
+    // 5.1 越权尝试记录器：403 不能只进 warn 日志，否则安全事件得靠 grep 还原
+    denialRecorder := auditlog.NewDenialRecorder(auditRepo)
+
+    // 6. 注册路由：角色来源与处理器一起注入。/admin 是无条件注册的，
+    //    缺 Roles 时 gin 要到请求命中才报“nil pointer”，所以 Router.Setup()
+    //    先做一轮装配守卫，缺依赖就在启动期 panic 并点名缺哪一项。
+    router := transhttp.NewRouter(engine, transhttp.RouterDeps{
+        AuthHandler: authHandler,
+        UserHandler: userHandler,
+        Roles:       userService,     // 同一实例兼任 RoleProvider
+        Denials:     denialRecorder, // 可为 nil：只是不记越权审计，不影响放行判定
+    })
 }
 ```
 
@@ -558,30 +587,122 @@ func (r *UserRepository) FindByID(ctx context.Context, id string) (*User, error)
 领域对象与持久化对象的转换：
 
 ```go
-// 领域对象 -> 持久化对象
-func toUserPO(u *user.User) *UserPO {
-    return &UserPO{
+// 领域对象 -> 持久化对象（infra/repository/user.go）
+func ToPO(u *user.User) *UserPO {
+    po := &UserPO{
         ID:             u.ID,
         Email:          u.Email,
-        PasswordHash:   u.Password,
+        Password:       u.Password,
         EmailVerified:  u.EmailVerified,
-        CreatedAt:      u.CreatedAt,
-        UpdatedAt:      u.UpdatedAt,
+        Locked:         u.Locked,
+        LockedUntil:    u.LockedUntil,
+        FailedAttempts: u.FailedAttempts,
+        Role:           u.Role.String(), // 领域侧为空时回落 DefaultRole()，列有 NOT NULL 约束
+        CreatedAt:      TimeNull{Time: u.CreatedAt, Valid: true},
+        UpdatedAt:      TimeNull{Time: u.UpdatedAt, Valid: true},
     }
+    // ...
+    return po
 }
 
 // 持久化对象 -> 领域对象
-func toUserDomain(po *UserPO) *user.User {
-    return &user.User{
+func (po *UserPO) ToDomain() *user.User {
+    if po == nil {
+        return nil // 仓储在部分失败时确实会返回 nil 元素，不能在此 panic
+    }
+
+    u := &user.User{
         ID:             po.ID,
         Email:          po.Email,
-        Password:       po.PasswordHash,
+        Password:       po.Password,
         EmailVerified:  po.EmailVerified,
-        CreatedAt:      po.CreatedAt,
-        UpdatedAt:      po.UpdatedAt,
+        Locked:         po.Locked,
+        LockedUntil:    po.LockedUntil,
+        FailedAttempts: po.FailedAttempts,
+        Role:           user.Role(po.Role), // 漏一行，降权与提权就都不会从库里读回来
+        CreatedAt:      createdAt,
+        UpdatedAt:      updatedAt,
     }
+    if u.Role == "" {
+        u.Role = user.DefaultRole() // 迁移未执行到的历史行回落到最小权限角色
+    }
+
+    return u
 }
 ```
+
+**映射字段只能手写不能“靠反射”**：两侧结构故意不同名（可空时间 ↔ `TimeNull`、
+角色 ↔ `string`），ORM 的自动映射会把差异静默变成零值。新增实体字段时必须
+同时改 `ToPO` 与 `ToDomain`，集成测试里那条“提权后重读仍是 admin”就是兼做这个回归哨兵。
+
+## 授权设计（最小 RBAC）
+
+两级角色（`user` / `admin`）带来的分层问题不是“要不要多一张表”，而是
+“授权判定到底放在哪一层、什么时刻算”。模板选定下面这套口径：
+
+| 关注点 | 落点 | 理由 |
+|--------|------|------|
+| 角色取值域 | `domain/user.Role` 值对象 | 把“是不是管理员”收敛到一处，扩角色时只改枚举 |
+| 单次变更合法性 | `User.GrantRole` | 属于单聚合不变量 |
+| “最后一个管理员” | `app/user.Service.SetUserRole` | 需要全表计数，单聚合看不见 |
+| 请求能不能进来 | `middleware.RequireAdmin` / `RequireOwnResource` | HTTP 语义（401/403）属于传输层 |
+| 权限数据的来源 | `RoleProvider` 端口，由 `app/user.Service` 实现 | 接口定义在消费方，中间件不必 import 领域类型 |
+| 越权尝试留痕 | `AccessDeniedRecorder` 端口 → `app/auditlog.DenialRecorder` | 端口同样定在消费方，transport 不必知道仓储存在 |
+
+### 403 为什么要进审计表
+
+越权尝试是账号接管的信号，只进 warn 日志的话它就跟百万行正常请求混在一起，
+事后取证得靠 grep。因此两个守卫在拒绝的同时调一次 `RecordAccessDenied`，
+写入 `security.admin_denied` / `security.ownership_denied` 两类动作，
+可直接被 `GET /admin/security-events` 检索。
+
+记录器有三条硬约束，少一条它自己就会变成新的故障源：
+
+- **永不返回错误**——403 是客户端的问题，不能因为审计写失败就变成 500
+- **按 (操作者, 范围, 路由) 在 60s 窗口内去重**——否则一个自动重试的前端能刷满审计表
+- **路由取 `c.FullPath()` 模板而不是实际 URL**——`/users/01H...` 会把去重键撑成无上限
+
+`Denials` 允许为 nil（脚手架的下游可以不要这条链路），但调用侧必须显式判空：
+Go 里对 nil 接口调方法直接 panic，实现体的 `d == nil` 接收者保护只能兜住
+“传了类型但未初始化”那一种情况。
+
+### 为什么访问令牌里不放 role
+
+角色写进 JWT 就被冻结成签发时刻的快照：被降权的管理员在令牌有效期内仍是管理员，
+“撤销权限”变成一件做不到的事，除非额外引入撤销黑名单。因此 `RequireAdmin` 每次
+**实时回查 `users.role` 列**，代价是多一次主键查询，换来的是“改完即生效”的授权语义。
+
+### 失败路径的状态码口径
+
+四类信号必须分开，混用会把排障方向整个带偏：
+
+- **401**——未携带有效令牌（客户端该去重新登录）
+- **403**——已认证但非管理员或非资源主人（`SYSTEM.FORBIDDEN`，同时写一条越权审计，见上节）
+- **500**——角色查询失败，或守卫被脱离 `NewRouter` 单独使用时撞上 `Roles == nil`（`Authorization is not configured`）
+- **启动期 panic**——挂了 `/admin` 路由却没装配 `Roles` 或 `UserHandler`（`admin routes require ...`）
+
+后两条并存不是冗余：中间件里的 `roles == nil` 分支是最后一道防线（守卫只在走 `Router.Setup()` 时生效），
+而启动期 panic 把同一类缺陷从“每个管理端请求一次 500”提前到服务根本起不来。装配缺失是部署缺陷，
+不靠流量被发现才有意义。它们都不降级放行、也不伪装成登录态问题：静默放行等于开放越权面，
+静默拒绝等于让下游以为 RBAC 生效了，只有显式报错能把它逼回装配处。
+
+### 首个管理员的建立
+
+模板**刻意不提供** `bootstrap_admin_email` 这类配置：那等于“谁先抢到那个邮箱注册谁就是管理员”，
+本身就是一条提权路径。首个管理员只能由运维在受控通道里写库建立：
+
+```sql
+UPDATE users SET role = 'admin' WHERE email = 'ops@example.com';
+```
+
+之后的提权/降权都走 `PATCH /api/v1/admin/users/:id/role`，因而始终经过
+“最后一个管理员”守卫并留下 `user.role_changed` 审计。
+
+### 角色变更只有一个入口
+
+`POST /admin/users` 的请求体**不接受** `role` 字段。一旦接受，就开出第二条提权通道，
+而它绕过“最后一个管理员”守卫与 `user.role_changed` 审计事件——角色变更必须只有一个入口。
+同理，执行者身份取自鉴权中间件而不是请求体：允许客户端自报 `actor` 等于能伪造审计记录。
 
 ## 事件驱动架构
 
@@ -658,10 +779,12 @@ authService := authentication.NewService(userRepo, tokenService, inProcessBus, m
 internal/
 ├── domain/                    # 领域层
 │   ├── user/                  # 用户聚合
-│   │   ├── entity.go          # User 聚合根
+│   │   ├── entity.go          # User 聚合根（含 GrantRole）
+│   │   ├── role.go            # Role 值对象：Valid/IsAdmin/ParseRole，空角色默认拒绝
+│   │   ├── errors.go          # ErrInvalidRole / ErrLastAdmin 哨兵（不含 HTTP 语义）
 │   │   ├── value_objects.go   # 值对象
 │   │   ├── events.go          # 领域事件（实现 DomainEvent 接口）
-│   │   └── repository.go      # 仓储接口
+│   │   └── repository.go      # 仓储接口 + UserQuery.Normalize
 │   ├── audit/                 # 审计日志上下文（append-only）
 │   │   ├── entity.go          # AuditLog 聚合根：只有构造器与富化方法
 │   │   ├── query.go           # Query + Normalize（分页/区间/过滤上限集中校验）
@@ -679,15 +802,20 @@ internal/
 │   │   ├── service.go         # 应用服务
 │   │   ├── dto.go             # DTO
 │   │   └── mapper.go          # 映射器
-│   ├── auditlog/              # 日志查询用例（只读，写路径在 listener）
+│   ├── auditlog/              # 日志查询用例（只读，安全事件的写路径在 listener 与 denial）
 │   │   ├── service.go         # QueryService：强制调用者身份 + 条件归一
+│   │   ├── denial.go          # DenialRecorder：403 落审计，去重 + 永不抛错
 │   │   ├── dto.go             # 分页与对外视图
 │   │   └── mapper.go          # 领域实体 → 响应
 │   └── user/                  # 用户用例
-│       └── service.go
+│       ├── service.go         # 自持读写（GetUserByID / UpdateProfile）与建号
+│       ├── admin.go           # ListUsers / SetUserRole / IsAdmin（兼任 RoleProvider）
+│       └── dto.go             # UserDTO / AdminUserSummary / AdminUserPage
 │
 ├── infra/                     # 基础设施层
+│   ├── auth/                  # TokenService 实现：JWT 编解码 + 令牌/会话存储
 │   ├── repository/            # 仓储实现（含日志表的 PO/mapper）
+│   │   └── gorm.go            # NewGORMConfig：TranslateError 等公共配置唯一来源
 │   ├── persistence/           # 数据库与 Redis 连接
 │   └── messaging/             # 消息队列
 │       ├── event_bus.go       # TaskPublisher（简化的 Asynq 发布器）
@@ -699,8 +827,8 @@ internal/
 │
 └── transport/                 # 传输层
     ├── http/
-    │   ├── handlers/          # HTTP Handler（含 audit_log.go 查询端点）
-    │   ├── middleware/        # 中间件
+    │   ├── handlers/          # HTTP Handler（audit_log.go 查询、user.go 管理端）
+    │   ├── middleware/        # 中间件（ownership.go 承载 RBAC 判定与 RoleProvider）
     │   └── response/          # 响应工具
     └── worker/                # 异步任务（Worker 进程）
         └── server.go          # Asynq 服务器封装
@@ -709,5 +837,5 @@ internal/
 ## 📚 延伸阅读
 
 - [领域模型文档](DOMAIN_MODEL.md) - 详细了解聚合根、值对象设计
-- [事件风暴文档](EVENT_STORMING.md) - 领域事件设计过程
+- [模板项目改造记录](模板项目改造记录.md) - 分层落地的批次演进与决策依据
 - [代码注释规范](../development/CODE_COMMENT_GUIDELINES.md) - 各层注释规范

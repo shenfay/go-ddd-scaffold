@@ -179,6 +179,44 @@ curl http://localhost:8080/api/v1/auth/me \
   -H "Authorization: Bearer <access_token>"
 ```
 
+### 4. 建立首个管理员
+
+新注册的账号角色恒为 `user`，访问 `/api/v1/admin/*` 会得到 403。模板不提供
+“启动时自动创建一个管理员”的配置（那等于“谁先抢到那个邮箱注册谁就是管理员”），
+首个管理员只能手动写库：
+
+```bash
+# 本地安装方式
+psql -d go_ddd_scaffold -c "UPDATE users SET role = 'admin' WHERE email = 'test@example.com';"
+
+# Docker Compose 方式
+docker compose exec postgres psql -U postgres -d go_ddd_scaffold \
+  -c "UPDATE users SET role = 'admin' WHERE email = 'test@example.com';"
+```
+
+角色存在数据库里而不在令牌里，所以**不需要重新登录**，下一个请求就是管理员。
+
+### 5. 验证管理端能力
+
+```bash
+# 用户列表（可加 ?role=admin&limit=20&offset=0）
+curl "http://localhost:8080/api/v1/admin/users" \
+  -H "Authorization: Bearer <access_token>"
+
+# 提权另一个账号
+curl -X PATCH "http://localhost:8080/api/v1/admin/users/<user_id>/role" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <access_token>" \
+  -d '{"role": "admin"}'
+
+# 跨用户安全事件（传 user_id 就是真过滤，不会被覆写成调用者）
+curl "http://localhost:8080/api/v1/admin/security-events?user_id=<user_id>" \
+  -H "Authorization: Bearer <access_token>"
+```
+
+把最后一个管理员降级会返回 409 `Cannot demote the last administrator`，
+这是预期行为：模板里没有自助提权入口，真降下去只能靠裸 SQL 恢复。
+
 ## 🛠️ 常用操作
 
 ### 启动 Worker（异步任务处理）

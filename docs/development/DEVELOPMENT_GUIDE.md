@@ -10,6 +10,7 @@
 - [测试规范](#测试规范)
 - [数据库迁移](#数据库迁移)
 - [认证与会话接入清单](#认证与会话接入清单)
+- [授权（RBAC）接入清单](#授权rbac接入清单)
 - [API 开发流程](#api-开发流程)
 - [代码审查](#代码审查)
 - [调试技巧](#调试技巧)
@@ -328,8 +329,8 @@ migrations/
 **正向迁移**（`003_create_email_verification_tokens_table.up.sql`）：
 ```sql
 CREATE TABLE IF NOT EXISTS email_verification_tokens (
-    id VARCHAR(26) PRIMARY KEY,
-    user_id VARCHAR(26) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    id VARCHAR(50) PRIMARY KEY,
+    user_id VARCHAR(50) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token VARCHAR(255) NOT NULL UNIQUE,
     expires_at TIMESTAMP NOT NULL,
     used BOOLEAN DEFAULT FALSE,
@@ -373,13 +374,13 @@ make db-status
 | `POST /api/v1/auth/logout-all` | 全端下线 | 账号疑似被盗时的自助止血入口 |
 | `GET /api/v1/auth/devices` | 列出在线设备 | 返回 `session_id`（非凭证）+ `is_current` |
 | `DELETE /api/v1/auth/devices/{id}` | 撤销指定设备 | 路径参数是 `session_id`；撤销他人会话按 404 处理 |
-| `GET /api/v1/auth/security-events` | 查**我自己**的安全事件 | 登录/登录失败/账号锁定/会话驱逐/资料更新，只读追加 |
+| `GET /api/v1/auth/security-events` | 查**我自己**的安全事件 | 登录/登录失败/账号锁定/会话驱逐/资料更新/角色变更，只读追加 |
 | `GET /api/v1/auth/activity-logs` | 查**我自己**的操作轨迹 | 注册/登录/登出/令牌刷新，按 `created_at DESC` |
 
 两个查询端点的共同契约（做「登录设备与活动」面板前先读一遍）：
 
 - **只能查自己**：主体身份取自访问令牌的 `user_id`，请求里的 `user_id` 参数会被覆盖，不是过滤条件。
-  跨用户的管理员查询属于 RBAC 能力，本模板尚未开放。
+  需要跨用户检索请用 `/api/v1/admin/*` 同名端点（见下面的授权接入清单）。
 - **分页**：`limit` 默认 20、最大 100，超出上限返回 400 而不是静默截断——静默 clamp 会让分页组件算出错误的总页数。
   `total` 是过滤条件下的全集条数（不是本页条数），与 `limit`/`offset` 一起足够前端算页数。
 - **过滤**：`status=SUCCESS|FAILED`（仅 security-events，传给 activity-logs 会直接 400 而不是被忽略）、
@@ -421,6 +422,63 @@ make db-status
   `user.device_sessions_evicted` 审计事件；下游可订阅它发送“你的某台设备已下线”通知。
 - `internal/app`、`internal/domain` 不得 import `redis` / `golang-jwt`，
   令牌与会话一律经 `authentication.TokenService` 端口访问。
+- **角色不进 JWT 声明**：授权判定必须实时回查 `users.role`。写进令牌就被冻结成签发时刻的快照，
+  被降权的管理员在令牌有效期内仍是管理员，“撤销权限”变成做不到的事。
+- 属主校验不靠“前端不展示入口”：`RequireOwnResource("id", roles)` 是 self-or-admin，
+  传 `nil` 则退化为严格 self-only（未接入 RBAC 的下游保有最紧口径）。
+
+## 授权（RBAC）接入清单
+
+模板只做两级最小角色：`user`（仅自持资源）与 `admin`（跨用户检索 + 角色变更）。
+没有 role-permission 关联表，也没有“超级管理员/只读管理员”这类预设——那是业务系统的决定。
+
+### 端点语义
+
+| 端点 | 语义 | 要点 |
+|------|------|------|
+| `GET /api/v1/admin/users` | 分页列用户，可按 `role` 过滤 | `role=` 空值表示不限，非法取值 400 |
+| `POST /api/v1/admin/users` | 管理员建号 | 请求体**不接受** `role`，建出来恒为 `user` |
+| `PATCH /api/v1/admin/users/{id}/role` | 设定目标角色 | 同值变更返回 200 但不落库不发事件；拒降最后一个 admin（409）；只写 `role + updated_at` 两列 |
+| `GET /api/v1/admin/security-events` | 跨用户安全事件 | `user_id` 是真过滤条件，不会被覆写成调用者 |
+| `GET /api/v1/admin/activity-logs` | 跨用户活动轨迹 | 同上，分页/过滤契约与自持端点一致 |
+
+所有 `/admin/*` 先过 JWT 鉴权再过 `RequireAdmin`：前者只回答“你是谁”，后者才回答
+“你能不能进来”。两级必须分开挂，否则一个过期令牌会伪装成一次越权尝试。
+
+### 前端必须知道的四件事
+
+1. **401 / 403 分开处理**：401 清令牌去登录，403 保留登录态并提示“无权限”。
+   把它们归为一类会让令牌过期的普通用户被告知“你没资格”。
+2. **不要把角色缓存在客户端做门禁**：授权判定实时回查数据库，菜单隐藏只是体验，
+   绕过前端的请求依然会被 403 拦住。
+3. **409 是可恢复状态**：“不能降掉最后一个管理员”——先提权另一人再重试即可，不要当未知错误上报。
+4. **角色变更去审计里看，不要去用户详情里推**：`user.role_changed` 带 `actor_id`/`from`/`to`，
+   这是回答“是谁提的权”的唯一渠道。
+
+### 首个管理员的建立
+
+没有 `bootstrap_admin_email` 这类配置：“谁先抢到那个邮箱注册谁就是管理员”本身就是一条提权路径。
+首个管理员必须由运维在受控通道写库：
+
+```sql
+UPDATE users SET role = 'admin' WHERE email = 'ops@example.com';
+```
+
+集成测试里的 `grantAdmin` 走的也是这条语句，不是某个测试专用的后门。
+
+### 新增管理端能力时的约束
+
+- 写在 `app/user/admin.go`（或对应上下文的 admin 服务），不要挤进自持用例；
+  两者一旦共用一个方法，“管理员跨用户”与“强制自持”就会在某次重构里丢在一起。
+- 执行者身份只能来自 `middleware.CurrentUserID(c)`。接受客户端自报 `actor` 等于允许伪造审计。
+- 接入 `RouterDeps.Roles`，否则 `Router.Setup()` 直接启动期 panic 并点名缺失项（这是故意的：
+  静默放行是越权面，静默拒绝会让下游以为 RBAC 已生效，而运行期 500 要等第一个请求才暴露）。
+- 需要留存越权尝试时接 `RouterDeps.Denials`（`auditlog.NewDenialRecorder(auditRepo)`）；
+  不接也能跑，403 只进日志不进审计表。两个守卫的调用侧已显式判空，传 nil 不会崩；但
+  自己在别处调记录器时别指望实现体里的 `d == nil` 保护——对 nil 接口调方法，
+  根本进不到函数体就 panic 了。
+- 新增需要管理员的端点时，集成测试里逐端点验一遍 403（见 `TestAdminRoutesRejectNonAdmin`）：
+  漏挂一处中间件就是一个静默的越权面，只验一条不足以暴露这类装配缺口。
 
 ## API 开发流程
 

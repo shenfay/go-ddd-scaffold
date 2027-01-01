@@ -363,6 +363,93 @@ APP_AUTH_ENFORCE_SESSION_ALIVE=true   # 或 configs/{APP_ENV}.yaml 的 auth.enfo
 > 客户端不得按“令牌失效”清理登录态；若上线后反馈“所有人突然掉线”，先查 Redis 可用性与键前缀是否变更
 > （前缀变更等价于全端下线）。
 
+#### 症状：老账号反馈“邮箱是对的但登不进去”
+
+`ValidateEmail` 把完整地址整体小写后入库，因此大写邮箱在登录时会被归一后去查库。
+迁移 `009` 负责把存量行一起归一，但它刻意跳过“同一小写写法已被其他行占用”的脏数据
+（强行 UPDATE 会撞 `users.email` 的 UNIQUE，让整个迁移失败），这些行就留下了
+“库里存大写、查询走小写”两套口径。
+
+```sql
+-- 1. 还有多少行没被归一
+SELECT id, email, created_at FROM users WHERE email <> LOWER(email) ORDER BY created_at;
+
+-- 2. 它们是不是真的有大小写变体共存（有则必须先人工合并，不能直接改）
+SELECT LOWER(u.email) AS mailbox, count(*), array_agg(u.email)
+FROM users u GROUP BY 1 HAVING count(*) > 1;
+```
+
+**处置**：确认冗余的那个账号无人使用后删掉或改其邮箱，再手动执行归一：
+
+```sql
+UPDATE users SET email = LOWER(email) WHERE id = '<ROW_ID>';
+```
+
+> 合并账号时以“哪个 mailbox 真能收到邮件”为准，而不是哪一行先建。两边可能分属不同
+> 使用者，但邮件服务商只会把它投递给同一个人——保留大写那行并不是在保护第二个账号，
+> 只是在给账号接管留门。
+
+### 管理端接口被拒（403 / 409 / 500）
+
+四个状态码指向完全不同的地方，先分流再查：
+
+| 状态码 | 含义 | 下一步 |
+|--------|------|--------|
+| **401** | 没带令牌或令牌无效/过期 | 去登录链路，不是权限问题 |
+| **403** `SYSTEM.FORBIDDEN` | 已登录但 `role <> 'admin'`（或不是资源主人） | 查库里的 `role` 列 |
+| **409** `SYSTEM.CONFLICT` | 目标是最后一个管理员 | 先提权另一人再重试 |
+| **500** `Authorization is not configured` | 守卫被脱离 `NewRouter` 单独用时 `RouterDeps.Roles` 未注入 | 正常装配下不会见到，见下方“启动期就挂” |
+| **500** 其他 | 角色回查失败（库不可达 / `role` 列不存在） | 先确认迁移 008 已执行 |
+
+装配缺失现在基本不会以 500 的形式出现：`Router.Setup()` 会先跑 `requireAdminDeps()`，
+缺 `Roles` 或 `UserHandler` 直接启动期 panic（`admin routes require ...`）。服务能起来
+就说明 RBAC 依赖已接上，接口返回 403 是真没权限，不是路由挂了空处理器。
+
+```bash
+# 1. 先确认“你是谁”：拿访问令牌解出 sub，确认它真的是你改过角色的那个账号
+curl -s http://localhost:8080/api/v1/auth/me -H "Authorization: Bearer $TOKEN"
+
+# 2. 再确认库里到底是不是 admin（授权判定每次请求都回查这一列）
+psql -d go_ddd_scaffold -c "SELECT id, email, role FROM users WHERE email = 'ops@example.com';"
+
+# 3. 409 时数一数还剩几个管理员
+psql -d go_ddd_scaffold -c "SELECT count(*) FROM users WHERE role = 'admin';"
+
+# 4. 确认迁移 008 真的执行了：role 列缺失会让每次回查报错，表现为 500 而不是 403
+make db-status
+psql -d go_ddd_scaffold -c "\d users" | grep role
+```
+
+**为什么改了库里的 `role` 不用重新登录**：角色不进 JWT，`RequireAdmin` 每个请求
+实时回查 `users.role`。反过来，**降权也是立即生效**的——这正是不把角色写进令牌的理由。
+如果业务反馈“已经把某人降了还能进管理端”，先查他是不是还有另一个 admin 账号，
+而不是先怀疑缓存（这里没有缓存）。
+
+**403 既留日志也进审计表**：越权尝试是账号接管的信号，`RequireAdmin` 与
+`RequireOwnResource` 的拒绝路径会打带 `trace_id` 的 warn 日志，同时写一条安全事件，
+因此不必登录服务器 grep 日志就能发现有人在试探管理端：
+
+```sql
+-- 自持入口看不到别人的记录，取管理员令牌后走管理端或直接查库
+SELECT created_at, action, user_id, ip, metadata->>'route' AS route
+FROM audit_logs
+WHERE action IN ('security.admin_denied', 'security.ownership_denied')
+ORDER BY created_at DESC LIMIT 20;
+```
+
+```bash
+# 同一人、同一路由 60s 内只记一条，因此“次数”不等于请求数
+curl -s "http://localhost:8080/api/v1/admin/security-events?action=security.admin_denied" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 需要完整请求链路时再用 trace_id 串日志
+grep "TRACE_ID_HERE" /tmp/api.log
+```
+
+> 审计写失败不会把 403 变成 500（记录器永不抛错），它只会退化成一条 warn。因此
+> “接口返回了 403 但审计表里没有对应记录”说明审计链路自身在报错，先去日志里找
+> `failed to persist access denial`，而不是怀疑守卫没生效。
+
 ### 请求限流
 
 #### 症状：429 Too Many Requests
@@ -420,13 +507,17 @@ ORDER BY created_at DESC LIMIT 10;
 
 ```bash
 docker compose logs --tail=50 worker | grep -E "Asynq|event"   # worker 是否在跑
-# 队列积压 → 消费者没上线（登录失败/锁定/驱逐走 critical，其余走 default）
+# 队列积压 → 消费者没上线（登录失败/锁定/驱逐/角色变更走 critical，其余走 default）
 redis-cli LLEN "asynq:{critical}"
 redis-cli LLEN "asynq:{default}"
 ```
 
 - **有登录失败但没有锁定记录**：还没达到 `auth.max_failed_attempts`，属正常；
   达到阈值后才会多出一条 `user.account_locked`。
+- **看不到别人的记录**：正常。自持端点会把 `user_id` 覆写成调用者，传参无效；
+  管理员跨用户检索请改走 `/api/v1/admin/security-events` 与 `/api/v1/admin/activity-logs`。
+- **角色变更查不到**：同一目标重复设为同一角色不会落审计（幂等短路）；只有真发生
+  `user` ↔ `admin` 切换时才有 `user.role_changed`，带 `actor_id`/`from`/`to`。
 - **时间过滤查不到**：`from`/`to` 只接受 RFC3339，区间为 `[from, to)`；
   `from=2026-06-01`（只给日期）会被判为非法参数而不是“当天零点”。
 

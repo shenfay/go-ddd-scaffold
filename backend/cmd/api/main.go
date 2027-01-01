@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
+	appuser "github.com/shenfay/go-ddd-scaffold/internal/app/user"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/auth"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
@@ -149,11 +150,21 @@ func main() {
 	// 9.1 审计与活动日志查询：写入在 worker 侧的 listener 完成，api 进程只读。
 	// 仓储构造与 cmd/worker 有 3–4 行重复，属批次 8 bootstrap 抽取范围；
 	// 目前只有一个调用方，提前抽象只会把装配约定猜错。
+	auditRepo := repository.NewAuditLogRepository(db)
 	auditQuery := auditlog.NewQueryService(
-		repository.NewAuditLogRepository(db),
+		auditRepo,
 		repository.NewActivityLogRepository(db),
 	)
 	auditHandler := handlers.NewAuditLogHandler(auditQuery)
+
+	// 9.1.1 越权尝试记录器：403 只进 warn 的话，安全事件就得到日志里 grep。
+	// 记录失败不阻断请求，因此这里无需处理错误。
+	denialRecorder := auditlog.NewDenialRecorder(auditRepo)
+
+	// 9.2 用户应用服务：管理员端接口的业务入口，同时充当 RequireAdmin 的角色来源。
+	// 角色判定必须回查数据库而非信任 JWT 声明，所以这里注入的是服务本身而不是令牌快照。
+	userService := appuser.NewService(userRepo, inProcessBus)
+	userHandler := handlers.NewAdminUserHandler(userService)
 
 	// 10. 设置 Gin 模式
 	gin.SetMode(ginMode(cfg.Server.Mode))
@@ -177,8 +188,11 @@ func main() {
 	apiRouter := transhttp.NewRouter(engine, transhttp.RouterDeps{
 		AuthHandler:  authHandler,
 		AuditHandler: auditHandler,
+		UserHandler:  userHandler,
 		TokenService: tokenService,
 		RateLimits:   limiters.routerLimits(),
+		Roles:        userService,
+		Denials:      denialRecorder,
 	})
 	apiRouter.Setup()
 
@@ -289,7 +303,7 @@ func toMiddlewareCORS(cfg config.CORSConfig) middleware.CORSConfig {
 
 // initDatabase 初始化数据库连接
 func initDatabase(cfg config.DatabaseConfig, m *metrics.Metrics) (*gorm.DB, error) {
-	db, err := gorm.Open(postgres.Open(cfg.DSN()), &gorm.Config{})
+	db, err := gorm.Open(postgres.Open(cfg.DSN()), repository.NewGORMConfig(nil))
 	if err != nil {
 		return nil, err
 	}

@@ -20,8 +20,11 @@ var ErrMissingActor = errors.New("query subject is required")
 // QueryService 审计与活动日志的查询编排。
 //
 // 职责边界：把"调用者身份"钉进查询条件、把查询条件收敛为合法形态、把领域实体转成对外视图。
-// 越权判断只发生在本服务这一处（覆写 UserID），不在 handler 里再判一次，
+// 自持查询的越权判断只发生在覆写 UserID 这一处，不在 handler 里再判一次，
 // 避免两处规则随时间漂移出缝隙。
+//
+// 管理员的跨用户检索（*ForAdmin）不覆写 UserID，但同样要求调用者身份：
+// 它的安全性由路由上的 RequireAdmin 保证，userID 在此只用于拦住"忘了传主体"的装配错误。
 //
 // 响应契约：返回的记录不含任何令牌明文。审计记录里与会话相关的字段只有 session ID
 // （可回显、非凭证），这是 DeviceSessionsEvicted 事件写入侧的约束，测试有回归断言。
@@ -97,4 +100,55 @@ func checkActor(ctx context.Context, scope, userID string) error {
 	logger.WithTrace(ctx).Warnw("log query rejected: missing actor", "scope", scope)
 
 	return ErrMissingActor
+}
+
+// ListSecurityEventsForAdmin 管理员侧的安全事件检索：q.UserID 由调用方决定，
+// 留空即全库检索；本方法不判定调用方是否真是管理员（那道防线在路由中间件）。
+func (s *QueryService) ListSecurityEventsForAdmin(ctx context.Context, actorID string, q audit.Query) (*SecurityEventPage, error) {
+	if err := checkActor(ctx, "admin/security-events", actorID); err != nil {
+		return nil, err
+	}
+
+	normalized, err := q.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	normalized.UserID = strings.TrimSpace(normalized.UserID)
+
+	logs, total, err := s.auditRepo.List(ctx, normalized)
+	if err != nil {
+		return nil, err
+	}
+
+	return &SecurityEventPage{
+		Items:  ToAuditLogResponses(logs),
+		Total:  total,
+		Limit:  normalized.Page.Limit,
+		Offset: normalized.Page.Offset,
+	}, nil
+}
+
+// ListActivityForAdmin 管理员侧的活动轨迹检索，语义同 ListSecurityEventsForAdmin
+func (s *QueryService) ListActivityForAdmin(ctx context.Context, actorID string, q activity.Query) (*ActivityPage, error) {
+	if err := checkActor(ctx, "admin/activity-logs", actorID); err != nil {
+		return nil, err
+	}
+
+	normalized, err := q.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	normalized.UserID = strings.TrimSpace(normalized.UserID)
+
+	logs, total, err := s.activityRepo.List(ctx, normalized)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ActivityPage{
+		Items:  ToActivityLogResponses(logs),
+		Total:  total,
+		Limit:  normalized.Page.Limit,
+		Offset: normalized.Page.Offset,
+	}, nil
 }

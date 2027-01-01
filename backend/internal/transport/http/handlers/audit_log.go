@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,6 +30,24 @@ type AuditLogHandler struct {
 	query *auditlog.QueryService
 }
 
+// 四条查询链路（自持/管理 × 安全事件/活动轨迹）只在三处不同：
+// 查谁、调哪个服务方法、要不要拒绝 status。把这三点提为参数后
+// 只剩一份解析与渲染逻辑，新增同类端点不会再抄出第四份。
+//
+// subject 为空表示"只看调用者自己"，由应用服务强制覆写 UserID；
+// 传具体 ID 则是管理端的代查。这个区别留在调用处显式写出，
+// 而不是用一个 crossUser bool 藏在共享逻辑里判断参数名。
+type (
+	securityLister func(context.Context, string, audit.Query) (*auditlog.SecurityEventPage, error)
+	activityLister func(context.Context, string, activity.Query) (*auditlog.ActivityPage, error)
+)
+
+// statusUnsupportedOnActivity 活动记录没有"成功/失败"维度。
+//
+// 这里不能静默忽略 status：照 security-events 抄参数过来的客户端
+// 会拿到全量轨迹却以为过滤生效了，与本批"越界显式报错"的契约相左。
+const statusUnsupportedOnActivity = "is not supported on activity logs, use the security-events endpoint"
+
 // NewAuditLogHandler 创建审计日志处理器
 func NewAuditLogHandler(query *auditlog.QueryService) *AuditLogHandler {
 	return &AuditLogHandler{query: query}
@@ -52,26 +71,7 @@ func NewAuditLogHandler(query *auditlog.QueryService) *AuditLogHandler {
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
 // @Router /auth/security-events [get]
 func (h *AuditLogHandler) ListSecurityEvents(c *gin.Context) {
-	base, err := parseLogQuery(c)
-	if err != nil {
-		response.Error(c, err)
-		return
-	}
-
-	q := audit.Query{
-		Actions:   base.actions,
-		Status:    audit.Status(strings.TrimSpace(c.Query("status"))),
-		TimeRange: base.timeRange,
-		Page:      base.page,
-	}
-
-	page, err := h.query.ListSecurityEvents(c.Request.Context(), middleware.CurrentUserID(c), q)
-	if err != nil {
-		response.Error(c, toQueryAppError(err))
-		return
-	}
-
-	response.Success(c, page)
+	h.listSecurity(c, "", h.query.ListSecurityEvents)
 }
 
 // ListActivityLogs 查询当前用户的操作轨迹
@@ -91,20 +91,96 @@ func (h *AuditLogHandler) ListSecurityEvents(c *gin.Context) {
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
 // @Router /auth/activity-logs [get]
 func (h *AuditLogHandler) ListActivityLogs(c *gin.Context) {
+	h.listActivity(c, "", h.query.ListActivity)
+}
+
+// ListSecurityEventsForAdmin 管理员跨用户检索安全事件
+//
+// @Summary List security events across users (admin)
+// @Description 分页返回安全事件，可按 user_id 限定对象；不传 user_id 即全库检索。需管理员角色。
+// @Tags Audit
+// @Produce json
+// @Security BearerAuth
+// @Param user_id query string false "目标用户 ID，留空表示不限定"
+// @Param limit query int false "每页条数，默认 20，最大 100"
+// @Param offset query int false "偏移量，默认 0"
+// @Param status query string false "按结果状态过滤" Enums(SUCCESS, FAILED)
+// @Param action query []string false "按事件类型过滤，可重复传递" collectionFormat(multi)
+// @Param from query string false "起始时间（RFC3339，含该时刻）"
+// @Param to query string false "截止时间（RFC3339，不含该时刻）"
+// @Success 200 {object} middleware.SuccessResponse{data=auditlog.SecurityEventPage} "查询成功"
+// @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
+// @Failure 401 {object} middleware.ErrorResponse "未认证"
+// @Failure 403 {object} middleware.ErrorResponse "非管理员"
+// @Router /admin/security-events [get]
+func (h *AuditLogHandler) ListSecurityEventsForAdmin(c *gin.Context) {
+	h.listSecurity(c, queryParam(c, "user_id"), h.query.ListSecurityEventsForAdmin)
+}
+
+// ListActivityLogsForAdmin 管理员跨用户检索活动轨迹
+//
+// @Summary List activity logs across users (admin)
+// @Description 分页返回活动记录，可按 user_id 限定对象。需管理员角色。
+// @Tags Audit
+// @Produce json
+// @Security BearerAuth
+// @Param user_id query string false "目标用户 ID，留空表示不限定"
+// @Param limit query int false "每页条数，默认 20，最大 100"
+// @Param offset query int false "偏移量，默认 0"
+// @Param action query []string false "按动作类型过滤，可重复传递" collectionFormat(multi)
+// @Param from query string false "起始时间（RFC3339，含该时刻）"
+// @Param to query string false "截止时间（RFC3339，不含该时刻）"
+// @Success 200 {object} middleware.SuccessResponse{data=auditlog.ActivityPage} "查询成功"
+// @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
+// @Failure 401 {object} middleware.ErrorResponse "未认证"
+// @Failure 403 {object} middleware.ErrorResponse "非管理员"
+// @Router /admin/activity-logs [get]
+func (h *AuditLogHandler) ListActivityLogsForAdmin(c *gin.Context) {
+	h.listActivity(c, queryParam(c, "user_id"), h.query.ListActivityForAdmin)
+}
+
+// listSecurity 安全事件查询的唯一实现。
+//
+// 自持端点传空 subject：UserID 保持为空，由应用服务覆写为调用者身份。
+// 把"能不能查别人"做成参数而不是复制整个方法，是为了让时间区间、分页、
+// 错误翻译这些规则只有一处口径；两处各自演进过一次，差异就只会体现在状态码上。
+func (h *AuditLogHandler) listSecurity(c *gin.Context, subject string, list securityLister) {
 	base, err := parseLogQuery(c)
 	if err != nil {
 		response.Error(c, err)
 		return
 	}
 
-	// 活动记录没有"成功/失败"维度。这里不能静默忽略 status：照 security-events 抄
-	// 参数过来的客户端会拿到全量轨迹却以为过滤生效了，与本批"越界显式报错"的契约相左。
-	if strings.TrimSpace(c.Query("status")) != "" {
-		response.Error(c, invalidQueryParam("status", "is not supported on activity logs, use /auth/security-events"))
+	page, err := list(c.Request.Context(), middleware.CurrentUserID(c), audit.Query{
+		UserID:    subject,
+		Actions:   base.actions,
+		Status:    audit.Status(queryParam(c, "status")),
+		TimeRange: base.timeRange,
+		Page:      base.page,
+	})
+	if err != nil {
+		response.Error(c, toQueryAppError(err))
 		return
 	}
 
-	page, err := h.query.ListActivity(c.Request.Context(), middleware.CurrentUserID(c), activity.Query{
+	response.Success(c, page)
+}
+
+// listActivity 活动轨迹查询的唯一实现；拒绝 status 的提示语两端共用。
+func (h *AuditLogHandler) listActivity(c *gin.Context, subject string, list activityLister) {
+	base, err := parseLogQuery(c)
+	if err != nil {
+		response.Error(c, err)
+		return
+	}
+
+	if queryParam(c, "status") != "" {
+		response.Error(c, invalidQueryParam("status", statusUnsupportedOnActivity))
+		return
+	}
+
+	page, err := list(c.Request.Context(), middleware.CurrentUserID(c), activity.Query{
+		UserID:    subject,
 		Actions:   base.actions,
 		TimeRange: base.timeRange,
 		Page:      base.page,
@@ -115,6 +191,11 @@ func (h *AuditLogHandler) ListActivityLogs(c *gin.Context) {
 	}
 
 	response.Success(c, page)
+}
+
+// queryParam 读取并 trim 一个查询参数；未提供时返回空串，由调用方解释为"不设限"
+func queryParam(c *gin.Context, name string) string {
+	return strings.TrimSpace(c.Query(name))
 }
 
 // logQuery 已从 query string 解析出的公共查询参数
@@ -159,7 +240,7 @@ func parseLogQuery(c *gin.Context) (logQuery, error) {
 
 // parseIntParam 解析整型参数；未提供时返回 0，由领域层解释为"取默认值"
 func parseIntParam(c *gin.Context, name string) (int, error) {
-	raw := strings.TrimSpace(c.Query(name))
+	raw := queryParam(c, name)
 	if raw == "" {
 		return 0, nil
 	}
@@ -178,7 +259,7 @@ func parseIntParam(c *gin.Context, name string) (int, error) {
 // "yesterday"、"next week" 这类自然语言，而接口声明的是 RFC3339。
 // 对外契约必须与文档一致——静默接受松散写法等于让同一查询在不同客户端手里语义不定。
 func parseTimeParam(c *gin.Context, name string) (time.Time, error) {
-	raw := strings.TrimSpace(c.Query(name))
+	raw := queryParam(c, name)
 	if raw == "" {
 		return time.Time{}, nil
 	}
@@ -204,22 +285,49 @@ func invalidQueryParam(name, reason string) error {
 // toQueryAppError 把领域层的条件错误翻译为 400；其余错误（如数据库故障）原样透传，
 // 交由统一错误中间件降级为 500，避免把基础设施细节写进响应体。
 func toQueryAppError(err error) error {
-	var message string
+	if translated, ok := toConditionAppError(err); ok {
+		return translated
+	}
 
 	switch {
 	case errors.Is(err, auditlog.ErrMissingActor):
-		message = "Authenticated identity is required to query logs"
-	case errors.Is(err, shared.ErrPageLimitExceeded):
-		message = fmt.Sprintf("limit must not exceed %d", shared.MaxPageSize)
-	case errors.Is(err, shared.ErrTimeRangeInverted):
-		message = "from must not be later than to"
-	case errors.Is(err, shared.ErrTooManyFilters):
-		message = fmt.Sprintf("at most %d action filters are allowed", shared.MaxFilters)
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest,
+			"Authenticated identity is required to query logs",
+			http.StatusBadRequest,
+		)
 	case errors.Is(err, audit.ErrInvalidStatus):
-		message = "status must be SUCCESS or FAILED"
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest, "status must be SUCCESS or FAILED", http.StatusBadRequest)
 	default:
 		return err
 	}
+}
 
-	return appErrors.NewAppError(appErrors.ErrCodeSystemInvalidRequest, message, http.StatusBadRequest)
+// toConditionAppError 翻译 domain/shared 的查询条件哨兵（分页越界、时间区间方向、过滤项超限）。
+//
+// 这几条错误在审计查询和用户列表里语义完全相同，各自再写一遍 switch
+// 迟早会只补一处——另一处的客户端就会拿到 500 而不是 400。
+// 未命中时返回 ok=false，由调用方继续处理自己的专属错误。
+func toConditionAppError(err error) (error, bool) {
+	switch {
+	case errors.Is(err, shared.ErrPageLimitExceeded):
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest,
+			fmt.Sprintf("limit must not exceed %d", shared.MaxPageSize),
+			http.StatusBadRequest,
+		), true
+	case errors.Is(err, shared.ErrTimeRangeInverted):
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest, "from must not be later than to", http.StatusBadRequest,
+		), true
+	case errors.Is(err, shared.ErrTooManyFilters):
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest,
+			fmt.Sprintf("at most %d action filters are allowed", shared.MaxFilters),
+			http.StatusBadRequest,
+		), true
+	default:
+		return nil, false
+	}
 }

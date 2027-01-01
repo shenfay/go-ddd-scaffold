@@ -90,7 +90,20 @@ definitions:
       last_login_at:
         type: string
     type: object
-  github_com_shenfay_go-ddd-scaffold_internal_app_user.UserDTO:
+  github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserPage:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserSummary'
+        type: array
+      limit:
+        type: integer
+      offset:
+        type: integer
+      total:
+        type: integer
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserSummary:
     properties:
       created_at:
         type: string
@@ -100,12 +113,27 @@ definitions:
         type: boolean
       id:
         type: string
-      last_login_at:
-        type: string
       locked:
         type: boolean
-      updated_at:
+      role:
         type: string
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_user.CreateUserCommand:
+    properties:
+      email:
+        type: string
+      password:
+        type: string
+    required:
+    - email
+    - password
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_user.SetUserRoleRequest:
+    properties:
+      role:
+        type: string
+    required:
+    - role
     type: object
   github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse:
     properties:
@@ -207,6 +235,279 @@ info:
   title: Go DDD Scaffold API
   version: "1.0"
 paths:
+  /admin/activity-logs:
+    get:
+      description: 分页返回活动记录，可按 user_id 限定对象。需管理员角色。
+      parameters:
+      - description: 目标用户 ID，留空表示不限定
+        in: query
+        name: user_id
+        type: string
+      - description: 每页条数，默认 20，最大 100
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量，默认 0
+        in: query
+        name: offset
+        type: integer
+      - collectionFormat: multi
+        description: 按动作类型过滤，可重复传递
+        in: query
+        items:
+          type: string
+        name: action
+        type: array
+      - description: 起始时间（RFC3339，含该时刻）
+        in: query
+        name: from
+        type: string
+      - description: 截止时间（RFC3339，不含该时刻）
+        in: query
+        name: to
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 查询成功
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.ActivityPage'
+              type: object
+        "400":
+          description: 查询参数非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: 非管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List activity logs across users (admin)
+      tags:
+      - Audit
+  /admin/security-events:
+    get:
+      description: 分页返回安全事件，可按 user_id 限定对象；不传 user_id 即全库检索。需管理员角色。
+      parameters:
+      - description: 目标用户 ID，留空表示不限定
+        in: query
+        name: user_id
+        type: string
+      - description: 每页条数，默认 20，最大 100
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量，默认 0
+        in: query
+        name: offset
+        type: integer
+      - description: 按结果状态过滤
+        enum:
+        - SUCCESS
+        - FAILED
+        in: query
+        name: status
+        type: string
+      - collectionFormat: multi
+        description: 按事件类型过滤，可重复传递
+        in: query
+        items:
+          type: string
+        name: action
+        type: array
+      - description: 起始时间（RFC3339，含该时刻）
+        in: query
+        name: from
+        type: string
+      - description: 截止时间（RFC3339，不含该时刻）
+        in: query
+        name: to
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 查询成功
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.SecurityEventPage'
+              type: object
+        "400":
+          description: 查询参数非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: 非管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List security events across users (admin)
+      tags:
+      - Audit
+  /admin/users:
+    get:
+      description: 分页返回用户摘要，可按角色过滤；需管理员角色
+      parameters:
+      - description: 按角色过滤，留空表示不限；取值大小写无关
+        enum:
+        - user
+        - admin
+        in: query
+        name: role
+        type: string
+      - description: 每页条数，默认 20，最大 100
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量，默认 0
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 查询成功
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserPage'
+              type: object
+        "400":
+          description: 查询参数非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: 非管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List users (admin)
+      tags:
+      - Admin
+    post:
+      consumes:
+      - application/json
+      description: 以邮箱和密码创建新用户，角色恒为 user；提权请另调 PATCH /admin/users/:id/role
+      parameters:
+      - description: 账号凭据
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.CreateUserCommand'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: 创建成功（角色恒为 user）
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserSummary'
+              type: object
+        "400":
+          description: 参数校验失败
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: 非管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "409":
+          description: 邮箱已存在
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create a user (admin)
+      tags:
+      - Admin
+  /admin/users/{id}/role:
+    patch:
+      consumes:
+      - application/json
+      description: 把目标用户的角色设置为 user 或 admin；拒绝把最后一个管理员降级。需管理员角色
+      parameters:
+      - description: 目标用户 ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: 目标角色
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.SetUserRoleRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 变更成功（目标已是该角色时同样返回 200）
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.AdminUserSummary'
+              type: object
+        "400":
+          description: 角色取值非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "403":
+          description: 非管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "404":
+          description: 目标用户不存在
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "409":
+          description: 目标是最后一个管理员
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Change a user's role (admin)
+      tags:
+      - Admin
   /auth/activity-logs:
     get:
       description: 分页返回当前登录用户的活动记录（注册、登录、登出、令牌刷新），按时间倒序
@@ -540,46 +841,6 @@ paths:
       summary: List my security events
       tags:
       - Audit
-  /users:
-    post:
-      consumes:
-      - application/json
-      parameters:
-      - description: 用户创建数据
-        in: body
-        name: request
-        required: true
-        schema:
-          type: object
-      produces:
-      - application/json
-      responses:
-        "201":
-          description: 创建成功
-          schema:
-            allOf:
-            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
-            - properties:
-                data:
-                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_user.UserDTO'
-              type: object
-        "400":
-          description: Validation error
-          schema:
-            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
-        "409":
-          description: 邮箱已存在
-          schema:
-            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
-        "500":
-          description: 服务器内部错误
-          schema:
-            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
-      security:
-      - BearerAuth: []
-      summary: 创建用户
-      tags:
-      - Users
   /users/{id}:
     get:
       parameters:

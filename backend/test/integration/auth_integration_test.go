@@ -17,6 +17,7 @@ import (
 
 	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
+	appuser "github.com/shenfay/go-ddd-scaffold/internal/app/user"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/audit"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
@@ -45,6 +46,7 @@ type AuthIntegrationSuite struct {
 	auditRepo    audit.Repository
 	activityRepo activity.Repository
 	auditHandler *handlers.AuditLogHandler
+	userSvc      *appuser.Service
 	metrics      *metrics.Metrics
 }
 
@@ -128,9 +130,7 @@ func (s *AuthIntegrationSuite) TearDownSuite() {
 // initDatabase 初始化数据库
 func (s *AuthIntegrationSuite) initDatabase(cfg config.DatabaseConfig) {
 	dsn := cfg.DSN()
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent), // 静默日志
-	})
+	db, err := gorm.Open(postgres.Open(dsn), repository.NewGORMConfig(logger.Default.LogMode(logger.Silent)))
 	s.Require().NoError(err, "Failed to connect to database")
 
 	// 自动迁移表结构：审计与活动日志表一并建好，让日志查询用例不依赖迁移脚本执行顺序
@@ -198,6 +198,9 @@ func (s *AuthIntegrationSuite) initServices(cfg *config.Config) {
 	s.bus = events.NewInProcessBus()
 	subscribeLogListeners(s.bus, auditRepo, activityRepo)
 
+	// 用户应用服务同时充当 RequireAdmin 的角色来源，与 cmd/api 的装配一致
+	s.userSvc = appuser.NewService(userRepo, s.bus)
+
 	registry := prometheus.NewRegistry() // 创建独立的 Prometheus 注册表
 	s.metrics = metrics.NewMetrics(registry)
 	s.authService = authentication.NewService(
@@ -230,6 +233,7 @@ func subscribeLogListeners(bus *events.InProcessBus, auditRepo audit.Repository,
 	bus.Subscribe(string(constants.EventUserTokenRefreshed), activityListener.HandleTokenRefreshed)
 	bus.Subscribe(string(constants.EventUserDeviceSessionsEvicted), auditListener.HandleDeviceSessionsEvicted)
 	bus.Subscribe(string(constants.EventUserProfileUpdated), auditListener.HandleUserProfileUpdated)
+	bus.Subscribe(string(constants.EventUserRoleChanged), auditListener.HandleUserRoleChanged)
 }
 
 // fanOut 把同一事件依次交给多个监听器；任一失败即返回错误，与 worker 侧语义一致
@@ -273,8 +277,10 @@ func (s *AuthIntegrationSuite) initRouter() {
 	apiRouter := transhttp.NewRouter(router, transhttp.RouterDeps{
 		AuthHandler:  authHandler,
 		AuditHandler: s.auditHandler,
+		UserHandler:  handlers.NewAdminUserHandler(s.userSvc),
 		TokenService: s.tokenService,
 		RateLimits:   nil,
+		Roles:        s.userSvc,
 	})
 	apiRouter.Setup()
 

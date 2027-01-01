@@ -341,8 +341,12 @@ services:
     environment:
       <<: *app-environment
       APP_SERVER_PORT: "8080"
+      # 指标走独立内部端口（server.metrics_port，默认 9091）：
+      # 只 expose 不 ports，宿主/公网摸不到，Prometheus 同网络内抓 api:9091
     ports:
       - "8080:8080"
+    expose:
+      - "9091"
     depends_on:
       postgres:
         condition: service_healthy
@@ -380,7 +384,7 @@ services:
 
   # PostgreSQL
   postgres:
-    image: postgres:15-alpine
+    image: postgres:17-alpine
     container_name: ddd-scaffold-postgres
     restart: unless-stopped
     environment:
@@ -400,7 +404,7 @@ services:
 
   # Redis
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     container_name: ddd-scaffold-redis
     restart: unless-stopped
     environment:

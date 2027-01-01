@@ -401,7 +401,7 @@ export PATH=$PATH:$(go env GOPATH)/bin
 curl http://localhost:8080/health
 
 # 2. 检查 /metrics 端点
-curl http://localhost:8080/metrics | head -20
+curl http://localhost:9091/metrics | head -20
 
 # 3. 重启 Prometheus
 pkill prometheus

@@ -19,7 +19,7 @@
 ```mermaid
 graph TB
     Client[客户端] --> API[API 服务 :8080]
-    API -->|暴露 /metrics| Prometheus[Prometheus :9090]
+    API -->|指标端口 :9091| Prometheus[Prometheus :9090]
     Prometheus -->|采集指标| Grafana[Grafana :3000]
     Grafana -->|展示| Dashboard[监控仪表盘]
 ```
@@ -27,7 +27,8 @@ graph TB
 **服务清单**：
 | 服务 | 端口 | 说明 |
 |------|------|------|
-| **API** | 8080 | 应用服务，暴露 `/metrics` 端点 |
+| **API** | 8080 | 业务应用服务（/metrics 不在此端口） |
+| **API 指标** | 9091 | Prometheus 抓取的内部端口，编排层不对外发布 |
 | **Prometheus** | 9090 | 指标采集和存储 |
 | **Grafana** | 3000 | 可视化仪表板 |
 
@@ -120,12 +121,12 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
 
-  # DDD-Scaffold API 服务
+  # DDD-Scaffold API 服务（指标走独立内部端口 server.metrics_port，默认 9091）
   - job_name: 'ddd-scaffold-api'
     scrape_interval: 5s
     metrics_path: '/metrics'
     static_configs:
-      - targets: ['localhost:8080']
+      - targets: ['localhost:9091']
         labels:
           service: 'api'
           environment: 'development'
@@ -378,7 +379,7 @@ prometheus --config.file=prometheus.yml \
 curl http://localhost:8080/health
 
 # 2. 检查 /metrics 端点
-curl http://localhost:8080/metrics | head -20
+curl http://localhost:9091/metrics | head -20
 
 # 3. 检查 Prometheus 配置
 cat prometheus.yml | grep -A 5 "ddd-scaffold-api"

@@ -552,7 +552,7 @@ redis-cli --scan --pattern 'asynq:{*' | sed -E 's/asynq:\{([^}:]*).*/\1/' | sort
 curl http://localhost:9090/api/v1/targets | python3 -m json.tool
 
 # 2. 检查 /metrics 端点
-curl http://localhost:8080/metrics | head -20
+curl http://localhost:9091/metrics | head -20
 
 # 3. 查看 Prometheus 日志
 tail -f /tmp/prometheus.log
@@ -587,7 +587,7 @@ for i in {1..10}; do
 done
 
 # 等待 1 分钟后查看
-curl http://localhost:8080/metrics | grep http_requests_total
+curl http://localhost:9091/metrics | grep http_requests_total
 ```
 
 ## 性能问题
@@ -599,7 +599,7 @@ curl http://localhost:8080/metrics | grep http_requests_total
 top -pid $(lsof -ti:8080)
 
 # 2. 查看 Goroutine 数量
-curl http://localhost:8080/metrics | grep go_goroutines
+curl http://localhost:9091/metrics | grep go_goroutines
 
 # 3. 生成 CPU profile
 go tool pprof http://localhost:8080/debug/pprof/profile?seconds=30
@@ -612,7 +612,7 @@ go tool pprof -http=:8081 /path/to/profile
 
 ```bash
 # 1. 查看内存使用
-curl http://localhost:8080/metrics | grep go_memstats
+curl http://localhost:9091/metrics | grep go_memstats
 
 # 2. 生成 Heap profile
 go tool pprof http://localhost:8080/debug/pprof/heap
@@ -697,7 +697,7 @@ curl -s -o /dev/null -w "" http://localhost:3000/login && echo "✅" || echo "�
 
 # 检查指标
 echo -n "Metrics endpoint: "
-curl -s http://localhost:8080/metrics > /dev/null && echo "✅" || echo "❌"
+curl -s http://localhost:9091/metrics > /dev/null && echo "✅" || echo "❌"
 
 # 检查数据库
 echo -n "Database: "
@@ -709,9 +709,9 @@ redis-cli ping > /dev/null 2>&1 && echo "✅" || echo "❌"
 
 echo ""
 echo "📊 指标统计:"
-echo "  HTTP Requests: $(curl -s http://localhost:8080/metrics | grep '^http_requests_total{' | awk -F' ' '{sum+=$2} END {print sum}')"
-echo "  Auth Success: $(curl -s http://localhost:8080/metrics | grep '^auth_success_total' | awk -F' ' '{print $2}')"
-echo "  Auth Failure: $(curl -s http://localhost:8080/metrics | grep '^auth_failure_total' | awk -F' ' '{print $2}')"
+echo "  HTTP Requests: $(curl -s http://localhost:9091/metrics | grep '^http_requests_total{' | awk -F' ' '{sum+=$2} END {print sum}')"
+echo "  Auth Success: $(curl -s http://localhost:9091/metrics | grep '^auth_success_total' | awk -F' ' '{print $2}')"
+echo "  Auth Failure: $(curl -s http://localhost:9091/metrics | grep '^auth_failure_total' | awk -F' ' '{print $2}')"
 ```
 
 使用：

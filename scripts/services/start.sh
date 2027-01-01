@@ -410,7 +410,7 @@ main() {
     echo "  📡 API 服务:"
     echo "     - 健康检查：http://localhost:8080/health"
     echo "     - Swagger:   http://localhost:8080/swagger/index.html"
-    echo "     - Metrics:   http://localhost:8080/metrics"
+    echo "     - Metrics:   http://localhost:9091/metrics"
     echo ""
     
     if [ "$START_MONITOR" = true ]; then

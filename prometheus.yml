@@ -16,24 +16,18 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
 
-  # DDD-Scaffold API 服务
+  # DDD-Scaffold API 服务（指标走独立内部端口 server.metrics_port，默认 9091；
+  # 业务端口 8080 已不再暴露 /metrics）。
+  # 服务在 docker-compose 里运行时把目标改为 api:9091（容器网络名）
   - job_name: 'ddd-scaffold-api'
     scrape_interval: 5s
     metrics_path: '/metrics'
     static_configs:
-      - targets: ['localhost:8080']
+      - targets: ['localhost:9091']
         labels:
           service: 'api'
           environment: 'development'
-          instance: 'localhost:8080'
+          instance: 'localhost:9091'
 
-  # DDD-Scaffold Worker 服务（如果运行）
-  - job_name: 'ddd-scaffold-worker'
-    scrape_interval: 5s
-    metrics_path: '/metrics'
-    static_configs:
-      - targets: ['localhost:8081']
-        labels:
-          service: 'worker'
-          environment: 'development'
-          instance: 'localhost:8081'
+  # worker 目前没有 HTTP 出口（指标只在 api 进程注册），不再配置抓取 job；
+  # 需要 worker 指标时先给 worker 接 NewMetricsServer 再加回本段

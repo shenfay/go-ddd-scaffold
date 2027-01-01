@@ -32,7 +32,10 @@ x-backend-build: &backend-build
 services:
   # PostgreSQL 数据库
   postgres:
-    image: postgres:15-alpine
+    # 17-alpine：15 已落后多个大版本。注意 PG 大版本的数据目录不兼容，
+    # 老环境首次切换需 docker compose down -v 重建卷（模板项目无存量数据，
+    # 下游有数据时走 pg_dumpall 迁移）
+    image: postgres:17-alpine
     container_name: ddd-scaffold-postgres
     restart: unless-stopped
     environment:
@@ -57,7 +60,9 @@ services:
 
   # Redis 缓存/消息队列
   redis:
-    image: redis:7-alpine
+    # 8-alpine：GETDEL 等命令链路 6.2+ 即支持，协议向后兼容，
+    # 旧 7.x 的 AOF/RDB 可被 8 直接加载，无需清卷
+    image: redis:8-alpine
     container_name: ddd-scaffold-redis
     restart: unless-stopped
     command: redis-server --appendonly yes
@@ -106,6 +111,10 @@ services:
       APP_SERVER_MODE: debug
     ports:
       - "8080:8080"
+    # 指标端口只在容器网络内可见，故意不写进 ports：宿主与公网都摸不到，
+    # Prometheus 同网段抓取走 api:9091
+    expose:
+      - "9091"
     depends_on:
       postgres:
         condition: service_healthy

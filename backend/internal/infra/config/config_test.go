@@ -372,3 +372,101 @@ func TestValidateRateLimitDisabledSkipsBucketCheck(t *testing.T) {
 
 	assert.NoError(t, cfg.Validate("development"))
 }
+
+// TestDefaultsMetricsAndRetention 指标端口与保留期的内置默认：
+// 默认值即模板的推荐口径（9091 避开宿主 Prometheus，保留期默认关不删存量）。
+func TestDefaultsMetricsAndRetention(t *testing.T) {
+	chdirToBackend(t)
+	clearEnv(t, "APP_SERVER_METRICS_PORT", "APP_RETENTION_ACTIVITY_DAYS", "APP_RETENTION_BATCH_SIZE", "APP_RETENTION_CRON")
+	t.Setenv("APP_JWT_SECRET", validSecret)
+
+	cfg, err := LoadWithEnv("nonexistent-env")
+	require.NoError(t, err)
+	assert.Equal(t, 9091, cfg.Server.MetricsPort)
+	assert.Equal(t, 0, cfg.Retention.ActivityDays)
+	assert.Equal(t, 1000, cfg.Retention.BatchSize)
+	assert.Equal(t, "0 3 * * *", cfg.Retention.Cron)
+}
+
+// TestValidateMetricsPortAndRetention 启动期拦截：端口撞车、越界与非法 cron。
+func TestValidateMetricsPortAndRetention(t *testing.T) {
+	chdirToBackend(t)
+	t.Setenv("APP_JWT_SECRET", validSecret)
+
+	base := func() *Config {
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("指标端口与业务端口相同被拒绝", func(t *testing.T) {
+		cfg := base()
+		cfg.Server.MetricsPort = cfg.Server.Port
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "metrics_port")
+	})
+
+	t.Run("指标端口越界被拒绝", func(t *testing.T) {
+		cfg := base()
+		cfg.Server.MetricsPort = 70000
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "metrics_port")
+	})
+
+	t.Run("保留天数为负被拒绝", func(t *testing.T) {
+		cfg := base()
+		cfg.Retention.ActivityDays = -1
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "activity_days")
+	})
+
+	t.Run("启用清理但批大小非法被拒绝", func(t *testing.T) {
+		cfg := base()
+		cfg.Retention.ActivityDays = 90
+		cfg.Retention.BatchSize = 0
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "batch_size")
+	})
+
+	t.Run("启用清理但 cron 字段数非法被拒绝", func(t *testing.T) {
+		cfg := base()
+		cfg.Retention.ActivityDays = 90
+		cfg.Retention.Cron = "every day"
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "retention.cron")
+	})
+
+	t.Run("五字段但取值越界的 cron 被拒绝", func(t *testing.T) {
+		// 只数格子拦不住这种表达式：它会漏到 worker 的 Scheduler.Register 才报错，
+		// 报错面变成整个进程起不来且不指向配置项
+		cfg := base()
+		cfg.Retention.ActivityDays = 90
+		cfg.Retention.Cron = "99 99 99 99 99"
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "retention.cron")
+	})
+
+	t.Run("带引号注入的 cron 被拒绝", func(t *testing.T) {
+		// .env 里给含空格的值加引号时，部分注入方式会连引号一起进环境变量
+		cfg := base()
+		cfg.Retention.ActivityDays = 90
+		cfg.Retention.Cron = `"0 3 * * *"`
+		err := cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "retention.cron")
+	})
+
+	t.Run("未启用清理时非法 cron 不阻断启动", func(t *testing.T) {
+		// 能力关闭就不拿一个不生效的配置项拒绝部署（与限流关闭同口径）
+		cfg := base()
+		cfg.Retention.ActivityDays = 0
+		cfg.Retention.Cron = "nonsense"
+		assert.NoError(t, cfg.Validate("development"))
+	})
+}

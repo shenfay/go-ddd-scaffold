@@ -13,6 +13,9 @@ server:
   trusted_proxies: []
   # 单个请求体上限（字节），默认 1MiB
   max_body_size: 1048576
+  # Prometheus 抓取的内部端口；与 port 相同会被启动期校验拒绝。
+  # 编排层不要把它发布到宿主/公网（compose 里用 expose 不用 ports）
+  metrics_port: 9091
 
 database:
   host: localhost

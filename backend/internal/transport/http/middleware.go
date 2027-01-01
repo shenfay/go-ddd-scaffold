@@ -9,10 +9,11 @@ import (
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 )
 
-// 默认跳过的探活与指标路径（访问日志与全局限流共用同一张表）：
+// 默认跳过的探活路径（访问日志与全局限流共用同一张表）：
 // 探活抓取频率远高于业务请求，进日志是噪声，进令牌桶会把编排器与
 // Prometheus 挤成 429，反被判定为服务不健康。
-var defaultSkipLogging = []string{"/health", "/health/live", "/health/ready", "/metrics"}
+// /metrics 不在其中：指标端点已迁到独立内部端口，业务路由表里已无此路径。
+var defaultSkipLogging = []string{"/health", "/health/live", "/health/ready"}
 
 // 默认请求体上限 1MB
 const defaultMaxBodySize int64 = 1 << 20

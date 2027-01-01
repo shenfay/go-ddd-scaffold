@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/joho/godotenv"
+	"github.com/robfig/cron/v3"
 	"github.com/spf13/viper"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
@@ -57,6 +58,7 @@ type Config struct {
 	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
 	Auth      AuthConfig      `mapstructure:"auth"`
 	Email     EmailConfig     `mapstructure:"email"`
+	Retention RetentionConfig `mapstructure:"retention"`
 }
 
 // ServerConfig HTTP 服务器配置
@@ -72,6 +74,10 @@ type ServerConfig struct {
 	TrustedProxies []string `mapstructure:"trusted_proxies"`
 	// MaxBodySize 单个请求体上限（字节），用于防御大包耗尽内存
 	MaxBodySize int64 `mapstructure:"max_body_size"`
+	// MetricsPort Prometheus 抓取的内部端口。指标体暴露队列深度、连接池水位等
+	// 运维信息，与业务 API 同端口发布等于让任何能访问业务端口的人拉走全量指标；
+	// 编排层不发布该端口即完成网络隔离（compose 用 expose 不用 ports）
+	MetricsPort int `mapstructure:"metrics_port"`
 }
 
 // DatabaseConfig 数据库连接配置
@@ -203,12 +209,28 @@ type SMTPConfig struct {
 	Timeout  time.Duration `mapstructure:"timeout"`
 }
 
+// RetentionConfig 活动日志保留期清理（worker 周期任务）。
+//
+// 只覆盖 activity_logs：审计端口的契约就是“不可删”（见 domain/audit.Repository），
+// 保留期入口开在配置里等于自己拆自己的审计链。默认全部关闭（activity_days=0），
+// 删存量数据属于显式决定，不预设为“模板自带就应该丢历史”。
+type RetentionConfig struct {
+	// ActivityDays 超过该天数的事务记录由周期任务删除；0 表示不清理
+	ActivityDays int `mapstructure:"activity_days"`
+	// BatchSize 单批删除行数上限：大表一次性 DELETE 会长时间持锁并膨胀 WAL，
+	// 分批循环把锁拆成短脉冲
+	BatchSize int `mapstructure:"batch_size"`
+	// Cron 周期任务的 asynq Scheduler 表达式（标准 5 字段），默认每天凌晨 3 点
+	Cron string `mapstructure:"cron"`
+}
+
 // envBindings 需要支持环境变量覆盖的全部配置键。
 // 显式列举而非依赖 AutomaticEnv，是因为 viper.Unmarshal 不会读取未绑定的环境变量。
 var envBindings = []string{
 	"server.port", "server.mode", "server.read_timeout", "server.write_timeout",
 	"server.idle_timeout", "server.shutdown_timeout",
-	"server.trusted_proxies", "server.max_body_size",
+	"server.trusted_proxies", "server.max_body_size", "server.metrics_port",
+	"retention.activity_days", "retention.batch_size", "retention.cron",
 	"database.host", "database.port", "database.name", "database.user",
 	"database.password", "database.ssl_mode", "database.max_open_conns",
 	"database.max_idle_conns", "database.conn_max_lifetime",
@@ -324,6 +346,31 @@ func (c *Config) Validate(env string) error {
 	for _, proxy := range c.Server.TrustedProxies {
 		if strings.TrimSpace(proxy) == "*" {
 			fail("server.trusted_proxies 不能配置为 \"*\"，这会让客户端可伪造 X-Forwarded-For 绕过限流")
+		}
+	}
+	if c.Server.MetricsPort <= 0 || c.Server.MetricsPort > 65535 {
+		fail("server.metrics_port 必须在 1-65535 之间，当前为 %d", c.Server.MetricsPort)
+	}
+	if c.Server.MetricsPort == c.Server.Port {
+		// 同端口两个 listener 必有一边 ListenAndServe 失败；提前到启动期报错，
+		// 而不是等 goroutine 里静默竞态后从日志里找“address already in use”
+		fail("server.metrics_port 不能与 server.port 相同（%d），指标端点必须走独立内部端口", c.Server.MetricsPort)
+	}
+
+	// Retention
+	if c.Retention.ActivityDays < 0 {
+		fail("retention.activity_days 不能为负数，当前为 %d（0 表示不清理）", c.Retention.ActivityDays)
+	}
+	if c.Retention.ActivityDays > 0 {
+		if c.Retention.BatchSize <= 0 {
+			fail("retention.batch_size 必须大于 0（启用清理时单批行数上限）")
+		}
+		// 用与 asynq Scheduler 同源的解析器（robfig/cron ParseStandard）做真实
+		// 解析：只数格子（fields==5）拦不住 "99 99 99 99 99" 这类语义非法表达式，
+		// 漏网的会拖到 worker 里 Register 才炸，报错面是整个进程起不来、
+		// 且不指向配置项；提前到全量校验阶段才能给出可定位的失败信息
+		if _, err := cron.ParseStandard(c.Retention.Cron); err != nil {
+			fail("retention.cron 不是合法的 5 字段 cron 表达式（%v），当前为 %q", err, c.Retention.Cron)
 		}
 	}
 
@@ -513,6 +560,13 @@ func setDefaults() {
 	// 默认不信任任何代理头；部署在 Nginx/ALB 之后时必须显式声明
 	viper.SetDefault("server.trusted_proxies", []string{})
 	viper.SetDefault("server.max_body_size", int64(1<<20))
+	// 指标内部端口：9090 通常被宿主 Prometheus/Grafana 占着，默认取 9091 避免撞车
+	viper.SetDefault("server.metrics_port", 9091)
+
+	// Retention：默认不清理任何存量数据，启用需显式下发 activity_days
+	viper.SetDefault("retention.activity_days", 0)
+	viper.SetDefault("retention.batch_size", 1000)
+	viper.SetDefault("retention.cron", "0 3 * * *")
 
 	// Database
 	viper.SetDefault("database.host", "localhost")

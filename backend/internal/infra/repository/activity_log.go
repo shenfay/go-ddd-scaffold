@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -133,4 +134,31 @@ func (r *activityLogRepository) List(ctx context.Context, q activity.Query) ([]*
 	}
 
 	return logs, total, nil
+}
+
+// DeleteBefore 分批删除早于 before 的活动记录，单次上限 limit 行。
+//
+// PG 不支持 DELETE ... LIMIT，故用“主键 IN 子查询”把取行与删行合成单语句：
+// 子查询按 created_at 升序取一批，锁范围天然限于这一批；返回 RowsAffected
+// 供调用方判断是否还有下一轮（< limit 即清理完毕）。
+// limit <= 0 视为调用错误直接报错，不静默删全表。
+func (r *activityLogRepository) DeleteBefore(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, errors.New("activity: DeleteBefore requires a positive limit")
+	}
+
+	table := ActivityLogPO{}.TableName()
+	batch := r.db.WithContext(ctx).Table(table).
+		Select("id").
+		Where("created_at < ?", before).
+		Order("created_at").
+		Limit(limit)
+
+	res := r.db.WithContext(ctx).Table(table).
+		Where("id IN (?)", batch).
+		Delete(nil)
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	return res.RowsAffected, nil
 }

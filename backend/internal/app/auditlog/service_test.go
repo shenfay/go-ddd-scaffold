@@ -62,6 +62,10 @@ func (r *fakeActivityRepo) List(_ context.Context, q activity.Query) ([]*activit
 	return r.logs, r.total, nil
 }
 
+func (r *fakeActivityRepo) DeleteBefore(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
+
 func newService() (*QueryService, *fakeAuditRepo, *fakeActivityRepo) {
 	auditRepo := &fakeAuditRepo{}
 	activityRepo := &fakeActivityRepo{}

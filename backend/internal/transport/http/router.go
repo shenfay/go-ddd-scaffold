@@ -5,7 +5,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 
@@ -121,8 +120,8 @@ func (r *Router) Setup() {
 	})
 	r.setupHealthProbes()
 
-	// Prometheus 指标端点
-	r.engine.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	// Prometheus 指标端点已迁至独立内部端口（NewMetricsServer）：
+	// 指标体暴露队列深度/连接池水位等运维信息，不应与业务 API 同端口发布
 
 	// API v1 路由组
 	v1 := r.engine.Group("/api/v1")

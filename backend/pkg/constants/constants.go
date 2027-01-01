@@ -72,6 +72,9 @@ const (
 	AsynqTaskLogUserRegistration    = "auth:log_user_registration"
 	AsynqTaskLogLoginAttempt        = "auth:log_login_attempt"
 	AsynqTaskCleanupExpiredTokens   = "auth:cleanup_expired_tokens"
+	// AsynqTaskRetentionCleanup 活动日志保留期清理（由 worker 内嵌的
+	// asynq Scheduler 按 retention.cron 周期投递，无载荷）
+	AsynqTaskRetentionCleanup = "system:retention_cleanup"
 )
 
 // 队列名称

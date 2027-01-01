@@ -54,6 +54,10 @@ func (r *stubActivityRepo) List(_ context.Context, q activity.Query) ([]*activit
 	return r.logs, r.total, nil
 }
 
+func (r *stubActivityRepo) DeleteBefore(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
+
 // serveAuditRequest 以指定身份发起一次查询，返回响应录制器
 func serveAuditRequest(t *testing.T, h *AuditLogHandler, target, userID string) *httptest.ResponseRecorder {
 	t.Helper()

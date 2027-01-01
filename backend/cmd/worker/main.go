@@ -8,17 +8,16 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hibiken/asynq"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 
+	"github.com/shenfay/go-ddd-scaffold/internal/app/retention"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/bootstrap"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/messaging"
-	"github.com/shenfay/go-ddd-scaffold/internal/infra/persistence"
-	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
 	"github.com/shenfay/go-ddd-scaffold/internal/listener"
 	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
@@ -82,7 +81,9 @@ func main() {
 	// 致命错误又必须反映到进程退出码上（supervisor 靠它判断重启）。
 	// 本 defer 在其余 defer 之前注册，按 LIFO 最后执行，于是 sqlDB.Close /
 	// redisClient.Close / logger.Close 都已落定才真正退出。
-	// 启动期（资源还没分配）的致命错误仍保留 log.Fatalf，那时无收尾可做。
+	// 因此只有 logger.Init 之前的失败保留 log.Fatalf（那时无收尾可做）；
+	// 之后的一律走 exitCode+return，否则 Fatalf 直接 os.Exit 会跳过
+	// logger.Close，文件日志模式下尾条排障信息恰恰可能丢在缓冲区里。
 	exitCode := 0
 	defer func() {
 		if exitCode != 0 {
@@ -104,54 +105,26 @@ func main() {
 
 	logger.Info("Starting Asynq Worker...")
 
-	// 3. 初始化 Redis 客户端和数据库
-	// 该客户端仅用于启动探活：任务队列由 asynq 自己持有连接，
-	// 但 Redis 不可用时 worker 跑了也没意义，因此这里 fail-fast
-	redisClient, err := persistence.NewRedis(persistence.RedisConfig{
-		Addr:     cfg.Redis.Addr,
-		Password: cfg.Redis.Password,
-		DB:       cfg.Redis.DB,
-		PoolSize: cfg.Redis.PoolSize,
-	})
+	// 3. 装配基础设施（Redis 探活、数据库连接与仓储构造与 api 共用同一入口，
+	// 连接池参数、释放顺序不再两进程各写一遍）。
+	// worker 没有指标出口，池监控传 nil 关闭
+	infra, err := bootstrap.Open(context.Background(), cfg, nil)
 	if err != nil {
-		logger.Error("Failed to connect to Redis: ", err)
-		log.Fatalf("Failed to connect to Redis: %v", err)
+		logger.Error("Failed to initialize infrastructure: ", err)
+		exitCode = 1
+		return
 	}
 	defer func() {
-		if err := redisClient.Close(); err != nil {
-			logger.Warn("Failed to close Redis client: ", err)
+		if err := infra.Close(); err != nil {
+			logger.Warn("Failed to close infrastructure: ", err)
 		}
 	}()
 
-	logger.Info("Redis connection established")
+	logger.Info("Redis and database connections established")
 
-	// 初始化数据库
-	db, err := gorm.Open(postgres.Open(cfg.Database.DSN()), repository.NewGORMConfig(nil))
-	if err != nil {
-		logger.Error("Failed to connect to database: ", err)
-		log.Fatalf("Failed to connect to database: %v", err)
-	}
-
-	sqlDB, err := db.DB()
-	if err != nil {
-		logger.Error("Failed to acquire database handle: ", err)
-		log.Fatalf("Failed to acquire database handle: %v", err)
-	}
-	defer func() {
-		if err := sqlDB.Close(); err != nil {
-			logger.Warn("Failed to close database connection: ", err)
-		}
-	}()
-
-	logger.Info("Database connection established")
-
-	// 4. 初始化仓储
-	auditLogRepo := repository.NewAuditLogRepository(db)
-	activityLogRepo := repository.NewActivityLogRepository(db)
-
-	// 5. 创建领域事件监听器（直接写 DB）
-	auditLogListener := listener.NewAuditLogListener(auditLogRepo)
-	activityLogListener := listener.NewActivityLogListener(activityLogRepo)
+	// 4. 领域事件监听器（直接写 DB）
+	auditLogListener := listener.NewAuditLogListener(infra.Repos.AuditLog)
+	activityLogListener := listener.NewActivityLogListener(infra.Repos.Activity)
 
 	// 6. 注册 Asynq 任务处理器
 	mux := asynq.NewServeMux()
@@ -159,16 +132,28 @@ func main() {
 		mux.HandleFunc(string(binding.name), createEventHandler(binding))
 	}
 
+	// 6.1 保留期清理：仅在显式配置了保留天数时接线（retention.activity_days>0）。
+	// 调度与消费都在本进程：Scheduler 按 cron 投递，handler 跑分批删除；
+	// 多 worker 实例同时触发时靠 asynq.Unique 在投递端去重，
+	// 任务本身按时间水位切片，重复执行不额外删数据
+	retentionParams := retention.Params{
+		ActivityDays: cfg.Retention.ActivityDays,
+		BatchSize:    cfg.Retention.BatchSize,
+	}
+	if retentionParams.Enabled() {
+		retentionSvc := retention.NewService(infra.Repos.Activity, retentionParams)
+		mux.HandleFunc(string(constants.AsynqTaskRetentionCleanup), func(ctx context.Context, _ *asynq.Task) error {
+			_, err := retentionSvc.Cleanup(ctx, time.Now())
+			return err
+		})
+	}
+
 	// 7. 创建 Asynq 服务器（队列权重由配置下发）
 	// 注册的是带部署前缀的物理队列名，与 API 侧入队同一套换算，
 	// 两边不一致时任务不会报错、只会在 Redis 里静默积压，所以把物理名打出来
 	physicalQueues := messaging.PhysicalQueues(cfg.Asynq.Namespace, cfg.Asynq.Queues)
 	srv := asynq.NewServer(
-		asynq.RedisClientOpt{
-			Addr:     cfg.Asynq.Addr,
-			Password: cfg.Redis.Password,
-			DB:       cfg.Redis.DB,
-		},
+		infra.AsynqRedisOpt(),
 		asynq.Config{
 			Concurrency:    cfg.Asynq.Concurrency,
 			Queues:         physicalQueues,
@@ -183,6 +168,33 @@ func main() {
 
 	logger.Info("Asynq server created with concurrency=", cfg.Asynq.Concurrency,
 		" queues=", strings.Join(messaging.PhysicalQueueNames(cfg.Asynq.Namespace, cfg.Asynq.Queues), ","))
+
+	// 7.1 周期调度器：只挂保留期清理一个入口，未启用时整个不创建
+	if retentionParams.Enabled() {
+		scheduler := asynq.NewScheduler(infra.AsynqRedisOpt(), nil)
+		_, err := scheduler.Register(cfg.Retention.Cron,
+			asynq.NewTask(string(constants.AsynqTaskRetentionCleanup), nil),
+			// 物理队列名：与业务事件同一套 namespace 换算，裸写逻辑名
+			// 会投进本部署不消费、永不报错只静默积压的键（见 queue.go）
+			asynq.Queue(messaging.PhysicalQueue(cfg.Asynq.Namespace, constants.QueueDefault)),
+			asynq.Timeout(30*time.Minute),
+			asynq.Unique(10*time.Minute),
+		)
+		if err != nil {
+			logger.Error("Failed to register retention schedule: ", err)
+			// 调度入口还在本分支内，return 后只走已注册的 defer（infra/logger）
+			exitCode = 1
+			return
+		}
+		if err := scheduler.Start(); err != nil {
+			logger.Error("Failed to start retention scheduler: ", err)
+			exitCode = 1
+			return
+		}
+		defer scheduler.Shutdown()
+		logger.Info("Retention scheduler started: cron=", cfg.Retention.Cron,
+			" activity_days=", cfg.Retention.ActivityDays)
+	}
 
 	// 8. 启动 Worker
 	// 运行期致命错误经 runErr 回 main 统一收尾：在 goroutine 里 log.Fatalf 等于

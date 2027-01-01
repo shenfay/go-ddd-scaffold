@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/audit"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
 )
@@ -449,4 +450,56 @@ func filterActivity(items []auditlog.ActivityLogResponse, action string) []audit
 	}
 
 	return matched
+}
+
+// TestActivityRetentionDeleteBefore 保留期清理的真库行为。
+//
+// 单元层只能验循环协议，分批 SQL 的正确性（PG 不支持 DELETE...LIMIT，
+// 靠主键 IN 子查询切批）必须在真库上钉住：老数据按水位删除、新数据保留、
+// limit 小于存量时只删一批、非法 limit 报错不删全表。
+func (s *AuthIntegrationSuite) TestActivityRetentionDeleteBefore() {
+	ctx := context.Background()
+	userID := "retention-user-" + time.Now().Format("150405.000")
+
+	insert := func(ageDays int, action string) {
+		log := &activity.ActivityLog{
+			UserID:    userID,
+			Action:    action,
+			Metadata:  activity.Metadata{},
+			CreatedAt: time.Now().AddDate(0, 0, -ageDays),
+		}
+		s.Require().NoError(s.activityRepo.Save(ctx, log))
+	}
+
+	// 120 天前的两条过期，10 天前的一条在线
+	insert(120, "auth.login")
+	insert(120, "auth.logout")
+	insert(10, "auth.login")
+
+	// limit=1 只许删一批：水位之上留一条，剩余两条不受影响
+	deleted, err := s.activityRepo.DeleteBefore(ctx, time.Now().AddDate(0, 0, -90), 1)
+	s.Require().NoError(err)
+	s.Assert().Equal(int64(1), deleted, "单批必须尊重 limit 上限")
+
+	// 继续清理直至删净，循环退出条件是"某批不满额"
+	total := deleted
+	for {
+		deleted, err = s.activityRepo.DeleteBefore(ctx, time.Now().AddDate(0, 0, -90), 1000)
+		s.Require().NoError(err)
+		total += deleted
+		if deleted < 1000 {
+			break
+		}
+	}
+	s.Assert().Equal(int64(2), total, "90 天水位之前的记录必须全部删除")
+
+	// 保留期内的记录一行都不能少
+	logs, n, err := s.activityRepo.List(ctx, activity.Query{UserID: userID})
+	s.Require().NoError(err)
+	s.Assert().Equal(int64(1), n)
+	s.Assert().Equal("auth.login", logs[0].Action)
+
+	// 非法 limit 必须显式报错，而不是当成"不限"清掉全表
+	_, err = s.activityRepo.DeleteBefore(ctx, time.Now(), 0)
+	s.Assert().Error(err, "limit<=0 不得静默演化为全表删除")
 }

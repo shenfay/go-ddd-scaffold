@@ -23,11 +23,11 @@ import (
 type fakeRepo struct {
 	users map[string]*user.User
 
-	roleUpdates     int
-	updates         int
-	emailUpdates    int
-	lastEmail       string
-	guardedCalls    int
+	roleUpdates  int
+	updates      int
+	emailUpdates int
+	lastEmail    string
+	guardedCalls int
 	// forcedCurrent 模拟"锁内真实当前值与调用方快照不一致"的竞态：
 	// 非空时 SetUserRoleGuarded 用它代替 target.Role 作临界区内读到的当前值
 	forcedCurrent   user.Role

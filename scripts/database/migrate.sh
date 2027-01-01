@@ -2,8 +2,10 @@
 
 # 数据库迁移脚本
 # 用法: ./scripts/database/migrate.sh [up|down|status|force]
+# 注意：相对路径（backend/configs/.env、migrations）以仓库根为 cwd，
+# 请在仓库根执行（backend/Makefile 的 db-status 已先 cd ..）。
 
-set -e
+set -euo pipefail
 
 # 颜色输出
 RED='\033[0;31m'
@@ -23,17 +25,33 @@ print_error() {
     echo -e "${RED}❌ $1${NC}"
 }
 
-# 检查环境变量
-if [ -z "$DATABASE_URL" ]; then
-    # 尝试从 .env 文件加载
-    if [ -f "backend/configs/.env" ]; then
-        export $(grep -v '^#' backend/configs/.env | xargs)
+# 加载环境变量
+# backend/configs/.env 只有 APP_DATABASE_*（APP_ 前缀统一改造后本脚本是漏网之鱼），
+# 因此这里优先用用户显式导出的 DATABASE_URL，其次才从 APP_DATABASE_* 拼装。
+ENV_FILE="backend/configs/.env"
+if [ -z "${DATABASE_URL:-}" ] && [ -f "$ENV_FILE" ]; then
+    # 旧写法 export $(grep -v '^#' "$ENV_FILE" | xargs) 会把含空格/引号的值拆坏
+    # （xargs 按空白重切词），改为整体 source：set -a 让文件里的赋值自动导出
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+fi
+
+if [ -z "${DATABASE_URL:-}" ]; then
+    if [ -n "${APP_DATABASE_HOST:-}" ]; then
+        # golang-migrate 的 postgres driver 按 URL 解析；若密码含 : / @ ? 等保留字符，
+        # 需先 urlencode 或改为直接导出 DATABASE_URL
+        DATABASE_URL="postgres://${APP_DATABASE_USER:-postgres}:${APP_DATABASE_PASSWORD:-}@${APP_DATABASE_HOST}:${APP_DATABASE_PORT:-5432}/${APP_DATABASE_NAME:-go_ddd_scaffold}?sslmode=${APP_DATABASE_SSL_MODE:-disable}"
+        export DATABASE_URL
     fi
 fi
 
-if [ -z "$DATABASE_URL" ]; then
-    print_error "DATABASE_URL not set"
-    echo "Please set DATABASE_URL or create backend/configs/.env"
+if [ -z "${DATABASE_URL:-}" ]; then
+    print_error "缺少数据库连接信息：既没有 DATABASE_URL，也没有 APP_DATABASE_HOST"
+    echo "两种供法任选其一："
+    echo "  1. 复制 backend/configs/.env.example 为 backend/configs/.env，填好 APP_DATABASE_*"
+    echo "  2. 直接导出完整连接串：export DATABASE_URL='postgres://user:pass@host:5432/db?sslmode=disable'"
     exit 1
 fi
 

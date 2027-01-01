@@ -1,0 +1,21 @@
+# golangci-lint 配置基线（v2 格式，适配 golangci-lint 2.x）
+#
+# 规则从宽起步：先只开确定性高的三件套（govet/staticcheck/errcheck），
+# 避免模板项目第一天就被风格类告警淹没；下游按需在此文件上加规则。
+#
+# CI job 暂未挂：本机与官方 release 的 golangci-lint 二进制由 go1.26 构建，
+# 对 go.mod 的 go 1.27.4 会拒绝加载配置（版本下限检查）。等 linter 发布
+# go1.27 构建版本后，在 .github/workflows/ci.yml 加一步
+# `golangci-lint run -c .golangci.yml` 即插即用，勿为跑 lint 降级 go.mod。
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+
+formatters:
+  enable:
+    - gofmt

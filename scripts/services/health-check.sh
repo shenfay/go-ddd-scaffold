@@ -3,7 +3,9 @@
 # 服务健康检查脚本
 # 用法: ./scripts/services/health-check.sh
 
-set -e
+# -u: 未定义变量直接报错，避免变量名拼错时把空串当路径去探测；
+# -o pipefail: 管道中段失败不再被末段退出码掩盖（curl 管道计数等场景）
+set -euo pipefail
 
 # 颜色输出
 RED='\033[0;31m'

@@ -7,6 +7,9 @@ on:
     branches: [ main, develop ]
 
 jobs:
+  # lint job 暂挂：官方 golangci-lint release 仍是 go1.26 构建，对 go.mod 的
+  # go 1.27.4 会在加载配置前拒绝运行。配置基线已在 backend/.golangci.yml 备好，
+  # linter 兼容后加一步 `golangci-lint run -c .golangci.yml` 即可。
   test:
     runs-on: ubuntu-latest
     
@@ -41,13 +44,48 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: '1.21'
+        # 版本以 backend/go.mod 的 go 指令为准（当前 1.27.4）；
+        # 硬编码 '1.21' 会在 go mod download 阶段直接失败
+        go-version-file: backend/go.mod
         cache: true
         cache-dependency-path: backend/go.sum
     
     - name: Install dependencies
       working-directory: ./backend
       run: go mod download
+    
+    # Migration dry-run：对 fresh 库完整跑一遍 up→down，让 SQL 语法错误、缺 down 文件、
+    # 列名漂移这类缺陷在本步就红。不能靠集成测试间接暴露：套件只走 AutoMigrate，
+    # 建的表没有 CHECK 与部分索引，迁移写错时集成测试照样绿。
+    #
+    # 配置生效路径（已核实 cmd/cli 与 cmd/api 共用 internal/infra/config.Load）：
+    #   代码默认值 < configs/{APP_ENV}.yaml < .env < APP_* 环境变量。
+    # APP_* 变量能脱离 yaml 单独生效：yaml 缺失时 viper 只在 os.ErrNotExist 上放行
+    # （“仅用默认值与环境变量”），且 database.* 全部在 envBindings 里显式 BindEnv，
+    # 弱类型解码支持以字符串给 int。本步仍带 APP_ENV=test，因为 backend/configs/test.yaml
+    # 在 working-directory=./backend 下相对 cwd 可读，能把库名/凭据的默认值兜住。
+    #
+    # postgres service 映射到宿主 5432（见上方 services.postgres.ports），凭据与集成测试
+    # 默认值同名同值；这里还是显式写 APP_DATABASE_*，避免 test.yaml 一改就把本步带偏。
+    #
+    # APP_JWT_SECRET 与迁移无关，但 config.Validate 是全量校验（密钥 <32 字节或
+    # 命中占位值即拒启动），不给就死在加载配置阶段。用 CI 专用串，与本仓真密钥解耦。
+    #
+    # down 不写 -all：cmd/cli 的子命令只有 up|down|status|force，其 down 分支
+    # 直接调 m.Down()，本身即是“始终回滚到 version 0”，多传一个参数只会被默默忽略。
+    - name: Migration dry-run
+      working-directory: ./backend
+      env:
+        APP_ENV: test
+        APP_DATABASE_HOST: localhost
+        APP_DATABASE_PORT: "5432"
+        APP_DATABASE_NAME: go_ddd_scaffold_test
+        APP_DATABASE_USER: postgres
+        APP_DATABASE_PASSWORD: postgres
+        APP_JWT_SECRET: ci-migration-dry-run-only-not-a-real-secret-0123456789
+      run: |
+        go run ./cmd/cli migrate up
+        go run ./cmd/cli migrate down
     
     - name: Run tests
       working-directory: ./backend
@@ -69,13 +107,17 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v4
       with:
-        go-version: '1.21'
+        go-version-file: backend/go.mod
     
     - name: Build
       working-directory: ./backend
       run: go build -v ./...
     
-    - name: Build Docker images
+    # api 与 worker 共用同一份 backend/Dockerfile（镜像内同时产出 api/worker/cli 三个二进制），
+    # 没有 Dockerfile.api / Dockerfile.worker，所以只需对 builder 阶段做一次冒烟构建；
+    # 不单独构建最终运行镜像：builder 已覆盖依赖下载与全量编译，是失败面最大的那段。
+    # build context 必须是仓库根（默认 working-directory 就是仓库根），
+    # 因为 Dockerfile 内写的是 COPY backend/...。
+    - name: Build Docker image (smoke)
       run: |
-        docker build -f backend/deployments/docker/Dockerfile.api -t go-ddd-scaffold-api:${{ github.sha }} ./backend
-        docker build -f backend/deployments/docker/Dockerfile.worker -t go-ddd-scaffold-worker:${{ github.sha }} ./backend
+        docker build -f backend/Dockerfile --target builder -t go-ddd-scaffold:${{ github.sha }} .

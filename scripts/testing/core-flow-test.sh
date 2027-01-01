@@ -17,7 +17,14 @@
 #   ./core-flow-test.sh -u myuser -e myuser@test.com
 #   ./core-flow-test.sh --username admin --base-url http://api.example.com/v1
 
-set -e
+set -euo pipefail
+
+# 颜色输出
+# 必须定义在 run_interactive 之前：set -u 下，交互分支里引用未定义的 ${GREEN} 会直接中断脚本
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
 
 # 默认值
 # 使用随机用户名和邮箱（格式：testuser_随机数@test.com）
@@ -29,22 +36,30 @@ BASE_URL="http://localhost:8080/api/v1"
 INTERACTIVE=false
 
 # 解析命令行参数
+# 先保存原始参数个数：下面的 while 循环会把 $# shift 到 0，
+# 循环后用 [ $# -eq 0 ] 判断“未传任何参数”恒为真，
+# 导致 -u xx -e xx 这种帮助推荐的用法也会弹交互 read。
+ARGC=$#
 while [[ $# -gt 0 ]]; do
   case $1 in
     -u|--username)
-      USERNAME="$2"
+      USERNAME="${2:-}"
+      if [ -z "$USERNAME" ]; then echo "错误：$1 需要一个值"; exit 1; fi
       shift 2
       ;;
     -e|--email)
-      EMAIL="$2"
+      EMAIL="${2:-}"
+      if [ -z "$EMAIL" ]; then echo "错误：$1 需要一个值"; exit 1; fi
       shift 2
       ;;
     -p|--password)
-      PASSWORD="$2"
+      PASSWORD="${2:-}"
+      if [ -z "$PASSWORD" ]; then echo "错误：$1 需要一个值"; exit 1; fi
       shift 2
       ;;
     -b|--base-url)
-      BASE_URL="$2"
+      BASE_URL="${2:-}"
+      if [ -z "$BASE_URL" ]; then echo "错误：$1 需要一个值"; exit 1; fi
       shift 2
       ;;
     -h|--help)
@@ -83,23 +98,25 @@ run_interactive() {
   echo "====================================="
   echo ""
   
-  read -p "请输入用户名 [默认：$USERNAME]: " input_username
+  # || true：非交互 stdin（CI、管道执行）下 read 返回非 0，set -e 会让脚本直接退出；
+  # 此时保持默认值继续即可。
+  read -p "请输入用户名 [默认：$USERNAME]: " input_username || true
   if [ -n "$input_username" ]; then
     USERNAME="$input_username"
   fi
   
-  read -p "请输入邮箱 [默认：$EMAIL]: " input_email
+  read -p "请输入邮箱 [默认：$EMAIL]: " input_email || true
   if [ -n "$input_email" ]; then
     EMAIL="$input_email"
   fi
   
-  read -s -p "请输入密码 [默认：$PASSWORD]: " input_password
+  read -s -p "请输入密码 [默认：$PASSWORD]: " input_password || true
   echo ""
   if [ -n "$input_password" ]; then
     PASSWORD="$input_password"
   fi
   
-  read -p "请输入 API 基础 URL [默认：$BASE_URL]: " input_base_url
+  read -p "请输入 API 基础 URL [默认：$BASE_URL]: " input_base_url || true
   if [ -n "$input_base_url" ]; then
     BASE_URL="$input_base_url"
   fi
@@ -112,8 +129,8 @@ run_interactive() {
   echo ""
 }
 
-# 如果没有提供任何参数，询问是否使用交互模式
-if [ "$INTERACTIVE" = false ] && [ $# -eq 0 ]; then
+# 只有真正未传任何参数（按 ARGC 判定，而非被 shift 清空后的 $#）时才询问是否进入交互模式
+if [ "$INTERACTIVE" = false ] && [ "$ARGC" -eq 0 ]; then
   echo ""
   echo -e "${YELLOW}💡 提示：可以使用以下参数自定义测试:${NC}"
   echo "  -u, --username     用户名"
@@ -122,7 +139,7 @@ if [ "$INTERACTIVE" = false ] && [ $# -eq 0 ]; then
   echo "  -b, --base-url     API 基础 URL"
   echo "  -i, --interactive  交互模式"
   echo ""
-  read -p "是否使用交互模式？(y/n) [默认：n]: " use_interactive
+  read -p "是否使用交互模式？(y/n) [默认：n]: " use_interactive || true
   echo ""
   if [ "$use_interactive" = "y" ] || [ "$use_interactive" = "Y" ]; then
     run_interactive
@@ -130,12 +147,6 @@ if [ "$INTERACTIVE" = false ] && [ $# -eq 0 ]; then
 elif [ "$INTERACTIVE" = true ]; then
   run_interactive
 fi
-
-# 颜色输出
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
 
 print_header() {
   echo ""

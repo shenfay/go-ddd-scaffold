@@ -3,7 +3,7 @@
 # Prometheus + Grafana 启动脚本
 # 用于快速启动监控栈
 
-set -e
+set -euo pipefail
 
 echo "🚀 Starting monitoring stack..."
 echo ""

@@ -8,10 +8,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
 )
 
 // TestAuthIntegration 运行集成测试套件
+//
+// 套件要真实 PostgreSQL/Redis，因此尊重 -short：文档里 make test-short 写明“跳过集成
+// 测试”，但没有这一道门时，SetupSuite 会在没有服务的机器上把整个套件跑成连库失败。
 func TestAuthIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("集成测试需要真实 PostgreSQL/Redis，已按 -short 跳过；完整运行请用 make test")
+	}
+
 	suite.Run(t, new(AuthIntegrationSuite))
 }
 
@@ -36,13 +45,15 @@ func (s *AuthIntegrationSuite) TestRegisterFlow() {
 	var response map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &response)
 
-	s.Contains(response, "user")
-	s.Contains(response, "access_token")
-	s.Contains(response, "refresh_token")
-	s.Contains(response, "expires_in")
+	// 统一响应包裹为 {code,message,data}，令牌与用户都在 data 里
+	data := s.payload(response)
+	s.Contains(data, "user")
+	s.Contains(data, "access_token")
+	s.Contains(data, "refresh_token")
+	s.Contains(data, "expires_in")
 
 	// 验证用户数据
-	user := response["user"].(map[string]interface{})
+	user := data["user"].(map[string]interface{})
 	s.Equal("test@example.com", user["email"])
 	s.False(user["email_verified"].(bool))
 }
@@ -71,9 +82,10 @@ func (s *AuthIntegrationSuite) TestLoginFlow() {
 	var response map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &response)
 
-	s.Contains(response, "user")
-	s.Contains(response, "access_token")
-	s.Contains(response, "refresh_token")
+	data := s.payload(response)
+	s.Contains(data, "user")
+	s.Contains(data, "access_token")
+	s.Contains(data, "refresh_token")
 }
 
 // TestLoginWithWrongPassword 测试登录失败场景
@@ -99,7 +111,7 @@ func (s *AuthIntegrationSuite) TestLoginWithWrongPassword() {
 
 	var response map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &response)
-	s.Equal("INVALID_CREDENTIALS", response["code"])
+	s.Equal("AUTH.INVALID_CREDENTIALS", response["code"])
 }
 
 // TestRefreshToken 测试刷新 Token
@@ -121,7 +133,7 @@ func (s *AuthIntegrationSuite) TestRefreshToken() {
 
 	var loginResponse map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &loginResponse)
-	refreshToken := loginResponse["refresh_token"].(string)
+	refreshToken := s.payload(loginResponse)["refresh_token"].(string)
 
 	// 使用 refresh token 刷新
 	refreshData := map[string]string{
@@ -140,9 +152,12 @@ func (s *AuthIntegrationSuite) TestRefreshToken() {
 	var refreshResponse map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &refreshResponse)
 
-	s.Contains(refreshResponse, "access_token")
-	s.Contains(refreshResponse, "refresh_token")
-	s.NotEqual(loginResponse["access_token"], refreshResponse["access_token"])
+	newData := s.payload(refreshResponse)
+	s.Contains(newData, "access_token")
+	s.Contains(newData, "refresh_token")
+	// 轮换的是刷新令牌（一次性使用）；不比访问令牌：同一秒内对新旧刷新令牌
+	// 签发的访问令牌 claims 完全一致，字面量相等并不违反契约
+	s.NotEqual(refreshToken, newData["refresh_token"])
 }
 
 // TestAccountLockAfterFailedAttempts 测试账户锁定机制
@@ -153,8 +168,11 @@ func (s *AuthIntegrationSuite) TestAccountLockAfterFailedAttempts() {
 	// 先注册用户
 	s.createUser(email, password)
 
-	// 连续失败 5 次
-	for i := 0; i < 5; i++ {
+	// 阈值跟着配置走，不在测试里叉乘一份数字：默认值属于领域，配置可以改
+	threshold := s.effectiveLockoutThreshold()
+
+	// 达到阈值前的每次失败都只返回凭证错误
+	for i := 0; i < threshold-1; i++ {
 		loginData := map[string]string{
 			"email":    email,
 			"password": "WrongPassword",
@@ -169,7 +187,7 @@ func (s *AuthIntegrationSuite) TestAccountLockAfterFailedAttempts() {
 		s.Equal(http.StatusUnauthorized, w.Code)
 	}
 
-	// 第 6 次尝试应该返回账户锁定
+	// 第 threshold 次尝试应该返回账户锁定
 	loginData := map[string]string{
 		"email":    email,
 		"password": "WrongPassword",
@@ -186,7 +204,32 @@ func (s *AuthIntegrationSuite) TestAccountLockAfterFailedAttempts() {
 
 	var response map[string]interface{}
 	json.Unmarshal(w.Body.Bytes(), &response)
-	s.Equal("ACCOUNT_LOCKED", response["code"])
+	s.Equal("AUTH.ACCOUNT_LOCKED", response["code"])
+}
+
+// effectiveLockoutThreshold 算出本次运行实际生效的锁定阈值。
+//
+// 装配层传 0 时应用服务会回退到领域默认值，测试拿同样的规则，
+// 避免把“5 次”写进用例后，调低配置就把一个正常行为当成失败。
+func (s *AuthIntegrationSuite) effectiveLockoutThreshold() int {
+	if s.cfg != nil && s.cfg.Auth.MaxFailedAttempts > 0 {
+		return s.cfg.Auth.MaxFailedAttempts
+	}
+
+	return user.DefaultMaxFailedAttempts
+}
+
+// payload 取出统一响应包裹里的业务数据。
+//
+// 所有成功响应都由 response.Success/Created 包成 {trace_id,timestamp,code,message,data}，
+// 断言直接摸顶层字段只会拿到 nil，看上去像“接口没返字段”而不是“测试读错了层”。
+func (s *AuthIntegrationSuite) payload(response map[string]interface{}) map[string]interface{} {
+	s.Require().Contains(response, "data", "响应缺少 data 字段：%v", response)
+
+	data, ok := response["data"].(map[string]interface{})
+	s.Require().True(ok, "data 不是对象：%v", response["data"])
+
+	return data
 }
 
 // createUser 辅助函数：创建测试用户

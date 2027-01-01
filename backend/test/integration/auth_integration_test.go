@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -14,14 +15,19 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/audit"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/auth"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
+	"github.com/shenfay/go-ddd-scaffold/internal/listener"
 	transhttp "github.com/shenfay/go-ddd-scaffold/internal/transport/http"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/handlers"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
+	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 )
 
@@ -35,6 +41,10 @@ type AuthIntegrationSuite struct {
 	router       *gin.Engine
 	authService  *authentication.Service
 	tokenService authentication.TokenService
+	bus          *events.InProcessBus
+	auditRepo    audit.Repository
+	activityRepo activity.Repository
+	auditHandler *handlers.AuditLogHandler
 	metrics      *metrics.Metrics
 }
 
@@ -43,14 +53,18 @@ func (s *AuthIntegrationSuite) SetupSuite() {
 	// 设置 Gin 为测试模式
 	gin.SetMode(gin.TestMode)
 
-	// 加载配置
+	// 加载配置。
+	//
+	// 注意 config 的配置文件路径是相对工作目录解析的，而 go test 的工作目录是本包目录，
+	// 因此这里的 LoadWithEnv("test") 读不到 backend/configs/test.yaml，
+	// 会因 jwt.secret 为空而报错并走下面的内联兜底。兜底配置才是本套件真正生效的配置。
+	// 把"配置文件与工作目录解耦"的统一化（含 APP_/TEST_ 两套环境变量口径）归入批次 9 的测试基建整理。
 	cfg, err := config.LoadWithEnv("test")
 	if err != nil {
-		// 如果 test 配置不存在，使用默认配置
 		cfg = &config.Config{
 			Database: config.DatabaseConfig{
 				Host:            getEnv("TEST_DB_HOST", "localhost"),
-				Port:            5432,
+				Port:            getEnvInt("TEST_DB_PORT", 5432),
 				Name:            getEnv("TEST_DB_NAME", "go_ddd_scaffold_test"),
 				User:            getEnv("TEST_DB_USER", "postgres"),
 				Password:        getEnv("TEST_DB_PASSWORD", "postgres"),
@@ -119,8 +133,8 @@ func (s *AuthIntegrationSuite) initDatabase(cfg config.DatabaseConfig) {
 	})
 	s.Require().NoError(err, "Failed to connect to database")
 
-	// 自动迁移表结构
-	err = db.AutoMigrate(&repository.UserPO{})
+	// 自动迁移表结构：审计与活动日志表一并建好，让日志查询用例不依赖迁移脚本执行顺序
+	err = db.AutoMigrate(&repository.UserPO{}, &repository.AuditLogPO{}, &repository.ActivityLogPO{})
 	s.Require().NoError(err, "Failed to migrate database")
 
 	s.db = db
@@ -170,19 +184,65 @@ func (s *AuthIntegrationSuite) initServices(cfg *config.Config) {
 	})
 	s.Require().NoError(err, "Failed to initialize token service")
 	s.tokenService = tokenService
-	inProcessBus := events.NewInProcessBus()
+
+	// 审计/活动日志仓储与查询服务：装配方式与 cmd/api 保持一致
+	auditRepo := repository.NewAuditLogRepository(s.db)
+	activityRepo := repository.NewActivityLogRepository(s.db)
+	s.auditRepo = auditRepo
+	s.activityRepo = activityRepo
+	s.auditHandler = handlers.NewAuditLogHandler(auditlog.NewQueryService(auditRepo, activityRepo))
+
+	// 事件总线：生产链路是 bus → bridge → Asynq → worker 里的 listener。
+	// 测试不起 worker，改为把同一批 listener 直接挂到进程内总线，
+	// 于是“HTTP 请求 → 领域事件 → 日志落库 → 查询端点”整条链路仍然是真的。
+	s.bus = events.NewInProcessBus()
+	subscribeLogListeners(s.bus, auditRepo, activityRepo)
+
 	registry := prometheus.NewRegistry() // 创建独立的 Prometheus 注册表
 	s.metrics = metrics.NewMetrics(registry)
 	s.authService = authentication.NewService(
 		userRepo,
 		tokenService,
-		inProcessBus,
+		s.bus,
 		s.metrics,
 		authentication.LockoutPolicy{
 			MaxFailedAttempts: cfg.Auth.MaxFailedAttempts,
 			LockoutDuration:   cfg.Auth.LockoutDuration,
 		},
 	)
+}
+
+// subscribeLogListeners 按 cmd/worker 的事件绑定表挂载监听器。
+//
+// 绑定关系与生产保持一份，否则测试里“事件被处理了”并不代表 worker 也会处理。
+func subscribeLogListeners(bus *events.InProcessBus, auditRepo audit.Repository, activityRepo activity.Repository) {
+	auditListener := listener.NewAuditLogListener(auditRepo)
+	activityListener := listener.NewActivityLogListener(activityRepo)
+
+	bus.Subscribe(string(constants.EventUserRegistered), activityListener.HandleUserRegistered)
+	bus.Subscribe(string(constants.EventUserLoggedIn), fanOut(
+		auditListener.HandleUserLoggedIn,
+		activityListener.HandleUserLoggedIn,
+	))
+	bus.Subscribe(string(constants.EventUserLoginFailed), auditListener.HandleLoginFailed)
+	bus.Subscribe(string(constants.EventUserAccountLocked), auditListener.HandleAccountLocked)
+	bus.Subscribe(string(constants.EventUserLoggedOut), activityListener.HandleUserLoggedOut)
+	bus.Subscribe(string(constants.EventUserTokenRefreshed), activityListener.HandleTokenRefreshed)
+	bus.Subscribe(string(constants.EventUserDeviceSessionsEvicted), auditListener.HandleDeviceSessionsEvicted)
+	bus.Subscribe(string(constants.EventUserProfileUpdated), auditListener.HandleUserProfileUpdated)
+}
+
+// fanOut 把同一事件依次交给多个监听器；任一失败即返回错误，与 worker 侧语义一致
+func fanOut(handlers ...events.Handler) events.Handler {
+	return func(ctx context.Context, evt events.DomainEvent) error {
+		for _, handle := range handlers {
+			if err := handle(ctx, evt); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
 }
 
 // initRouter 初始化路由
@@ -212,6 +272,7 @@ func (s *AuthIntegrationSuite) initRouter() {
 	// 使用 Router 集中注册路由
 	apiRouter := transhttp.NewRouter(router, transhttp.RouterDeps{
 		AuthHandler:  authHandler,
+		AuditHandler: s.auditHandler,
 		TokenService: s.tokenService,
 		RateLimits:   nil,
 	})
@@ -224,6 +285,9 @@ func (s *AuthIntegrationSuite) initRouter() {
 func (s *AuthIntegrationSuite) cleanupTestData() {
 	// 删除所有用户数据
 	s.db.Exec("DELETE FROM users")
+	// 日志表同样按用例会话清理，否则上一用例留下的记录会让分页断言假性失败
+	s.db.Exec("DELETE FROM audit_logs")
+	s.db.Exec("DELETE FROM activity_logs")
 
 	// 清理 Redis 测试数据
 	s.redis.FlushDB(context.Background())
@@ -235,5 +299,21 @@ func getEnv(key, defaultValue string) string {
 	if value == "" {
 		return defaultValue
 	}
+	return value
+}
+
+// getEnvInt 获取整型环境变量。端口可覆盖是必需的：本机 5432 已被别的实例占用时，
+// 写死的默认值会让集成测试没有任何办法指向真正的测试库。
+func getEnvInt(key string, defaultValue int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue
+	}
+
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultValue
+	}
+
 	return value
 }

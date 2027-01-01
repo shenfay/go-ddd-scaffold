@@ -15,7 +15,8 @@ jobs:
     
     services:
       postgres:
-        image: postgres:15
+        # 与 docker-compose.yml 同版本：CI 验的 SQL 行为必须贴合开发/部署环境
+        image: postgres:17-alpine
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -29,7 +30,7 @@ jobs:
           --health-retries 5
       
       redis:
-        image: redis:7-alpine
+        image: redis:8-alpine
         ports:
           - 6379:6379
         options: >-
@@ -39,10 +40,10 @@ jobs:
           --health-retries 5
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
     
     - name: Set up Go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v7
       with:
         # 版本以 backend/go.mod 的 go 指令为准（当前 1.27.4）；
         # 硬编码 '1.21' 会在 go mod download 阶段直接失败
@@ -92,7 +93,9 @@ jobs:
       run: go test -v -race -coverprofile=coverage.out ./...
     
     - name: Upload coverage reports to Codecov
-      uses: codecov/codecov-action@v3
+      # v3 的旧 uploader 已被 Codecov 服务端停用，这一步在 v3 下是“报错但 job 仍绿”
+      # 的静默断链；v4+ 换新版 CLI，v7 为当前主版本
+      uses: codecov/codecov-action@v7
       with:
         files: ./backend/coverage.out
         flags: unittests
@@ -102,10 +105,10 @@ jobs:
     needs: test
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
     
     - name: Set up Go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v7
       with:
         go-version-file: backend/go.mod
     

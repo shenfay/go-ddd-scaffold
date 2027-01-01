@@ -238,3 +238,44 @@ func TestAdmittedRequestsRecordNothing(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, denials.denials)
 }
+
+// TestRequireOwnResourceEncodingCannotBypassSelfCheck 用 URL 编码、尾斜杠、大小写变体
+// 拼他人 ID 都不能绕过 self 比较而读到他人资源。
+//
+// 这条回归钉的是“归一不会反转成放行”：中间件与 handler 读的是同一个 c.Param，
+// gin 已在路由前把 %XX 解码进 URL.Path，所以 c.Param("id") 拿到的是解码后的分段。
+// 无论末尾/前导空格被 TrimSpace 后是否碰巧等于某个 ID，判定的唯一放行条件是
+// “解码后的路径参数 == 当前登录者”，攻击者拿不到别人的真 ID 就过不了；
+// 而尾斜杠会让路由根本匹配不上（非 200）。因此实现只在 TrimSpace 之上做精确比较、
+// 不额外小写归一是刻意的：一旦 lowercase，USER-1 与 user-1 会混为同一主体，
+// 反而是真正的身份混淆。这里把四种构造一律断成“不得进入业务处理”。
+func TestRequireOwnResourceEncodingCannotBypassSelfCheck(t *testing.T) {
+	// 当前登录者为 user-1；以下 URL 均指向另一个账号 victim（或 victim 的变体）
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"明文他人 ID", "/api/v1/users/victim"},
+		{"URL 编码尾空格", "/api/v1/users/victim%20"},
+		{"URL 编码前导空格", "/api/v1/users/%20victim"},
+		{"NBSP 前缀", "/api/v1/users/%C2%A0victim"},
+		{"尾斜杠", "/api/v1/users/victim/"},
+		// 自身 ID 的大小写变体：比较区分大小写，USER-1 != user-1，不能被当作 self 放行
+		{"自身 ID 大写变体", "/api/v1/users/USER-1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			denials := &stubDenials{}
+			// 非管理员：自持以外的访问一律拦下
+			rec := serve(newOwnershipEngine("user-1", RequireOwnResource("id", &stubRoles{admin: false}, denials)), tc.path)
+
+			assert.NotEqual(t, http.StatusOK, rec.Code, "编码/变体不得被当作 self 放行")
+			assert.NotEqual(t, "handled", rec.Body.String(), "被拒请求不得触达业务处理")
+		})
+	}
+
+	// 对照组：真实自身 ID 仍应正常放行，证明上面的拒绝不是把主流程一并打挂
+	okRec := serve(newOwnershipEngine("user-1", RequireOwnResource("id", &stubRoles{admin: false}, &stubDenials{})), "/api/v1/users/user-1")
+	assert.Equal(t, http.StatusOK, okRec.Code)
+}

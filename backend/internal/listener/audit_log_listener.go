@@ -23,6 +23,27 @@ func NewAuditLogListener(repo audit.Repository) *AuditLogListener {
 	return &AuditLogListener{repo: repo}
 }
 
+// HandleUserRegistered 处理用户注册事件
+//
+// 与 HandleUserRoleChanged 同一口径：执行者只进 metadata.actor_id，user_id 始终是被建号的人。
+// 自助注册 ActorID 为空（本人操作、无第三方执行者），此时不写 actor_id 键，
+// 避免下游把"没有执行者"误读成"执行者是空字符串"这种可疑数据。
+// 注册是一个完成的事实，状态为 SUCCESS；失败分支（邮箱已存在）在设计上不产生事件。
+// 该事件不携带请求维度（IP/UA），因此不调 FromRequest：宁缺毋滥。
+func (l *AuditLogListener) HandleUserRegistered(ctx context.Context, evt events.DomainEvent) error {
+	e, err := asEvent[*user.UserRegistered](evt)
+	if err != nil {
+		return err
+	}
+
+	log := audit.NewSuccess(e.UserID, e.Email, e.EventName()).OccurredAt(e.Timestamp)
+	if e.ActorID != "" {
+		log.WithMetadata("actor_id", e.ActorID)
+	}
+
+	return l.repo.Save(ctx, log)
+}
+
 // HandleUserLoggedIn 处理用户登录成功事件
 func (l *AuditLogListener) HandleUserLoggedIn(ctx context.Context, evt events.DomainEvent) error {
 	e, err := asEvent[*user.UserLoggedIn](evt)

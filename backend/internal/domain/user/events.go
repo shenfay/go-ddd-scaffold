@@ -11,6 +11,13 @@ import (
 // 不要就地拼结构体字面量。两条路径并存时，新增字段极易只补一边，
 // 静默产出字段不全的事件（载荷会落进 audit_logs/activity_logs）。
 // 时间戳统一取 utils.Now() 而非 time.Now()，与实体保持一致以支持时钟注入。
+//
+// 事件只声明 EventName/OccurredAt 两个接口方法（见 events.DomainEvent）。
+// 早先每个事件还带过 GetType/GetPayload，注释写的是"兼容 Worker 反序列化"，
+// 但 worker 侧实际按 eventBinding 里登记的具体类型做 json.Unmarshal，
+// 从不经过那两个方法，全仓也无任何调用点——留着只会让人以为存在一条未声明的契约。
+// 事件名的唯一取值域在 pkg/constants，与队列映射、worker 绑定的三处一致性
+// 由 events_name_test.go 的表驱动用例钉住（名字漂移会让审计静默丢失而非报错）。
 
 // 编译期断言：所有领域事件实现 events.DomainEvent 接口
 var (
@@ -45,18 +52,24 @@ const (
 	LoginFailedReasonUnknownEmail = "unknown_email"
 )
 
-// UserRegistered 用户注册领域事件
+// UserRegistered 用户注册领域事件。
+//
+// ActorID 记录"这次注册是谁发起的"：自助注册由本人完成，留空；
+// 管理员建号时必须带上管理员身份，否则审计里会出现"有人被建号但查不到是谁建的"
+// 这种断链记录——与角色变更同一口径。载荷用 omitempty，自助注册不会多出空字段。
 type UserRegistered struct {
 	UserID    string    `json:"user_id"`
 	Email     string    `json:"email"`
+	ActorID   string    `json:"actor_id,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 }
 
-// NewUserRegisteredEvent 创建用户注册事件
-func NewUserRegisteredEvent(userID, email string) *UserRegistered {
+// NewUserRegisteredEvent 创建用户注册事件；actorID 为空表示本人自助注册
+func NewUserRegisteredEvent(userID, email, actorID string) *UserRegistered {
 	return &UserRegistered{
 		UserID:    userID,
 		Email:     email,
+		ActorID:   actorID,
 		Timestamp: utils.Now(),
 	}
 }
@@ -66,12 +79,6 @@ func (e *UserRegistered) EventName() string { return "user.registered" }
 
 // OccurredAt 返回事件发生时间
 func (e *UserRegistered) OccurredAt() time.Time { return e.Timestamp }
-
-// GetPayload 获取事件数据（保留兼容旧接口）
-func (e *UserRegistered) GetPayload() interface{} { return e }
-
-// GetType 获取事件类型（保留兼容 Worker 反序列化）
-func (e *UserRegistered) GetType() string { return "user.registered" }
 
 // UserLoggedIn 用户登录领域事件
 type UserLoggedIn struct {
@@ -95,10 +102,8 @@ func NewUserLoggedInEvent(userID, email, ip, userAgent, device string) *UserLogg
 	}
 }
 
-func (e *UserLoggedIn) EventName() string       { return "user.logged_in" }
-func (e *UserLoggedIn) OccurredAt() time.Time   { return e.Timestamp }
-func (e *UserLoggedIn) GetPayload() interface{} { return e }
-func (e *UserLoggedIn) GetType() string         { return "user.logged_in" }
+func (e *UserLoggedIn) EventName() string     { return "user.logged_in" }
+func (e *UserLoggedIn) OccurredAt() time.Time { return e.Timestamp }
 
 // LoginFailed 登录失败事件
 type LoginFailed struct {
@@ -120,10 +125,8 @@ func NewLoginFailedEvent(userID, email, ip, reason string) *LoginFailed {
 	}
 }
 
-func (e *LoginFailed) EventName() string       { return "user.login_failed" }
-func (e *LoginFailed) OccurredAt() time.Time   { return e.Timestamp }
-func (e *LoginFailed) GetPayload() interface{} { return e }
-func (e *LoginFailed) GetType() string         { return "user.login_failed" }
+func (e *LoginFailed) EventName() string     { return "user.login_failed" }
+func (e *LoginFailed) OccurredAt() time.Time { return e.Timestamp }
 
 // AccountLocked 账户锁定事件
 type AccountLocked struct {
@@ -147,10 +150,8 @@ func NewAccountLockedEvent(userID, email, ip string, failedAttempts int, lockedU
 	}
 }
 
-func (e *AccountLocked) EventName() string       { return "user.account_locked" }
-func (e *AccountLocked) OccurredAt() time.Time   { return e.Timestamp }
-func (e *AccountLocked) GetPayload() interface{} { return e }
-func (e *AccountLocked) GetType() string         { return "user.account_locked" }
+func (e *AccountLocked) EventName() string     { return "user.account_locked" }
+func (e *AccountLocked) OccurredAt() time.Time { return e.Timestamp }
 
 // UserLoggedOut 用户登出领域事件
 type UserLoggedOut struct {
@@ -168,10 +169,8 @@ func NewUserLoggedOutEvent(userID, email string) *UserLoggedOut {
 	}
 }
 
-func (e *UserLoggedOut) EventName() string       { return "user.logged_out" }
-func (e *UserLoggedOut) OccurredAt() time.Time   { return e.Timestamp }
-func (e *UserLoggedOut) GetPayload() interface{} { return e }
-func (e *UserLoggedOut) GetType() string         { return "user.logged_out" }
+func (e *UserLoggedOut) EventName() string     { return "user.logged_out" }
+func (e *UserLoggedOut) OccurredAt() time.Time { return e.Timestamp }
 
 // TokenRefreshed Token刷新事件
 //
@@ -195,10 +194,8 @@ func NewTokenRefreshedEvent(userID, ip, device string) *TokenRefreshed {
 	}
 }
 
-func (e *TokenRefreshed) EventName() string       { return "user.token_refreshed" }
-func (e *TokenRefreshed) OccurredAt() time.Time   { return e.Timestamp }
-func (e *TokenRefreshed) GetPayload() interface{} { return e }
-func (e *TokenRefreshed) GetType() string         { return "user.token_refreshed" }
+func (e *TokenRefreshed) EventName() string     { return "user.token_refreshed" }
+func (e *TokenRefreshed) OccurredAt() time.Time { return e.Timestamp }
 
 // DeviceSessionsEvicted 并发会话超出上限、旧设备被强制下线的领域事件。
 //
@@ -235,10 +232,8 @@ func NewDeviceSessionsEvictedEvent(
 	}
 }
 
-func (e *DeviceSessionsEvicted) EventName() string       { return "user.device_sessions_evicted" }
-func (e *DeviceSessionsEvicted) OccurredAt() time.Time   { return e.Timestamp }
-func (e *DeviceSessionsEvicted) GetPayload() interface{} { return e }
-func (e *DeviceSessionsEvicted) GetType() string         { return "user.device_sessions_evicted" }
+func (e *DeviceSessionsEvicted) EventName() string     { return "user.device_sessions_evicted" }
+func (e *DeviceSessionsEvicted) OccurredAt() time.Time { return e.Timestamp }
 
 // UserProfileUpdated 用户资料更新事件
 type UserProfileUpdated struct {
@@ -256,10 +251,8 @@ func NewUserProfileUpdatedEvent(userID, email string) *UserProfileUpdated {
 	}
 }
 
-func (e *UserProfileUpdated) EventName() string       { return "user.profile_updated" }
-func (e *UserProfileUpdated) OccurredAt() time.Time   { return e.Timestamp }
-func (e *UserProfileUpdated) GetPayload() interface{} { return e }
-func (e *UserProfileUpdated) GetType() string         { return "user.profile_updated" }
+func (e *UserProfileUpdated) EventName() string     { return "user.profile_updated" }
+func (e *UserProfileUpdated) OccurredAt() time.Time { return e.Timestamp }
 
 // UserRoleChanged 授权角色变更事件。
 //
@@ -287,7 +280,5 @@ func NewUserRoleChangedEvent(userID, email, actorID string, from, to Role) *User
 	}
 }
 
-func (e *UserRoleChanged) EventName() string       { return "user.role_changed" }
-func (e *UserRoleChanged) OccurredAt() time.Time   { return e.Timestamp }
-func (e *UserRoleChanged) GetPayload() interface{} { return e }
-func (e *UserRoleChanged) GetType() string         { return "user.role_changed" }
+func (e *UserRoleChanged) EventName() string     { return "user.role_changed" }
+func (e *UserRoleChanged) OccurredAt() time.Time { return e.Timestamp }

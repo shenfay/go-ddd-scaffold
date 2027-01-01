@@ -430,6 +430,11 @@ func (c *Config) Validate(env string) error {
 		if c.RateLimit.Login.Rate <= 0 || c.RateLimit.Login.Burst <= 0 {
 			fail("rate_limit.login 的 rate/burst 必须大于 0")
 		}
+		// register 同样被 cmd/api 装配成分端点限流器：漏校会让 0/负值静默回落到
+		// 默认 60/min（或删除注册限流），配置写错时拿不到任何报错信号
+		if c.RateLimit.Register.Rate <= 0 || c.RateLimit.Register.Burst <= 0 {
+			fail("rate_limit.register 的 rate/burst 必须大于 0")
+		}
 	}
 
 	// Auth

@@ -80,11 +80,16 @@ func parseBearerToken(c *gin.Context, tokenService authentication.TokenService) 
 		if stderrors.As(err, &appErr) && appErr.HTTPStatus >= http.StatusInternalServerError {
 			return nil, err
 		}
-		// 仅区分"过期"与"无效"两类，其余细节留在服务端日志
+		// 仅区分"过期"与"无效"两类，其余细节留在服务端日志。
+		// 不得直接返回 pkg/errors/auth 的包级单例：AppError 可被 WithError/WithMetadata
+		// 就地改写，共享实例会造成跨请求串味（项目已确立"错误对象逐请求新建"约束）。
+		// 该包不在改动范围，故在此以相同 code/文案构造新实例，文案从单例读取避免漂移。
 		if stderrors.Is(err, authErr.ErrTokenExpired) {
-			return nil, authErr.ErrTokenExpired
+			return nil, appErrors.NewAppError(
+				appErrors.ErrCodeAuthTokenExpired, authErr.ErrTokenExpired.Message, http.StatusUnauthorized)
 		}
-		return nil, authErr.ErrInvalidToken
+		return nil, appErrors.NewAppError(
+			appErrors.ErrCodeAuthInvalidToken, authErr.ErrInvalidToken.Message, http.StatusUnauthorized)
 	}
 
 	return claims, nil
@@ -103,4 +108,33 @@ func CurrentUserEmail(c *gin.Context) string {
 // CurrentSessionID 读取当前会话 ID，未认证或旧令牌无该声明时返回空字符串
 func CurrentSessionID(c *gin.Context) string {
 	return c.GetString(CtxKeySessionID)
+}
+
+// Unauthorized 构造"未登录"错误，handler 与中间件的 401 拒绝路径共用这一个入口。
+//
+// 必须逐请求新建，不复用包级单例：AppError 可被 WithError/WithMetadata 就地改写，
+// 共享实例会把一个请求的 cause 串进后续请求的响应与日志。
+// 收敛在一处的另一个理由：文案与错误码一旦分叉，客户端按 code 分支的登录态
+// 处理就会在同一条链路上时灵时不灵。
+func Unauthorized() *appErrors.AppError {
+	return appErrors.NewAppError(
+		appErrors.ErrCodeSystemUnauthorized,
+		"Authentication required",
+		http.StatusUnauthorized,
+	)
+}
+
+// RequireIdentity 读取当前登录身份；缺失时写入 401 并中止请求，返回 ok=false。
+//
+// 路由一旦漏挂鉴权中间件，不能默默"以空用户身份"继续往下走；
+// 拿不到身份属于拒绝路径，中止后由 ErrorHandling 统一渲染，不让各 handler
+// 各自选择是回 401 还是放行。
+func RequireIdentity(c *gin.Context) (string, bool) {
+	userID := CurrentUserID(c)
+	if userID == "" {
+		c.Error(Unauthorized())
+		c.Abort()
+		return "", false
+	}
+	return userID, true
 }

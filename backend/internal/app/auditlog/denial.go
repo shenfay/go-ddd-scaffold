@@ -104,13 +104,18 @@ func NewDenialRecorder(auditRepo audit.Repository) *DenialRecorder {
 //
 // 该方法永不返回错误：审计写入失败只记 warn，不能让一次记录失败把 403 变成 500，
 // 那会让调用方以为自己的越权尝试成功触达了业务逻辑。
+//
+// 去重键只在写入成功后才登记（见 suppressed / markRecorded 的拆分）：
+// 去重是限流手段，但"丢失一条安全事件"比"多记一条"严重——若写入失败仍占住窗口，
+// 后续同类越权会在窗口内"既没落审计也被抑制"，恰恰在最需要取证的失败场景下丢信号。
 func (d *DenialRecorder) RecordAccessDenied(ctx context.Context, denial AccessDenial) {
 	if d == nil || d.auditRepo == nil {
 		return
 	}
 
 	now := utils.Now()
-	if d.suppressed(joinDenialKey(denial.ActorID, denial.Scope, denial.Route), now) {
+	key := joinDenialKey(denial.ActorID, denial.Scope, denial.Route)
+	if d.suppressed(key, now) {
 		return
 	}
 
@@ -121,24 +126,35 @@ func (d *DenialRecorder) RecordAccessDenied(ctx context.Context, denial AccessDe
 		WithMetadata("route", denial.Route)
 
 	if err := d.auditRepo.Save(ctx, record); err != nil {
+		// 写失败不登记去重键：让下一次同类越权仍会尝试落审计，宁可多试也不丢事件
 		logger.WithTrace(ctx).Warnw("failed to persist access denial",
 			"actor_id", denial.ActorID,
 			"scope", denial.Scope,
 			"route", denial.Route,
 			"error", err.Error(),
 		)
+		return
 	}
+
+	d.markRecorded(key, now)
 }
 
-// suppressed 报告这次拒绝是否落在去重窗口内，并在放行时刷新时间戳。
-// 顺手在水位线之上清理过期键，让去重表的大小聚在活跃越权尝试者量级，而不是历史累计量。
+// suppressed 报告这次拒绝是否落在去重窗口内（只读，不登记）。
+// 登记推迟到审计写入成功后，见 RecordAccessDenied 的取舍说明。
 func (d *DenialRecorder) suppressed(key string, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if last, ok := d.seen[key]; ok && now.Sub(last) < d.window {
-		return true
-	}
+	last, ok := d.seen[key]
+	return ok && now.Sub(last) < d.window
+}
+
+// markRecorded 在审计写入成功后登记去重键，刷新窗口起点。
+// 顺手在水位线之上清理过期键，让去重表的大小聚在活跃越权尝试者量级，而不是历史累计量。
+func (d *DenialRecorder) markRecorded(key string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	d.seen[key] = now
 
 	if len(d.seen) > denialKeysHighWater {
@@ -148,8 +164,6 @@ func (d *DenialRecorder) suppressed(key string, now time.Time) bool {
 			}
 		}
 	}
-
-	return false
 }
 
 // joinDenialKey 用不可能出现在用户 ID 与路由里的分隔符拼键，

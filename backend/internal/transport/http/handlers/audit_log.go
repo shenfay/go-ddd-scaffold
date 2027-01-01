@@ -61,7 +61,7 @@ func NewAuditLogHandler(query *auditlog.QueryService) *AuditLogHandler {
 // @Produce json
 // @Security BearerAuth
 // @Param limit query int false "每页条数，默认 20，最大 100"
-// @Param offset query int false "偏移量，默认 0"
+// @Param offset query int false "偏移量，默认 0；须非负且不超过 10000，越界返回 400"
 // @Param status query string false "按结果状态过滤" Enums(SUCCESS, FAILED)
 // @Param action query []string false "按事件类型过滤，可重复传递" collectionFormat(multi)
 // @Param from query string false "起始时间（RFC3339，含该时刻）"
@@ -69,6 +69,7 @@ func NewAuditLogHandler(query *auditlog.QueryService) *AuditLogHandler {
 // @Success 200 {object} middleware.SuccessResponse{data=auditlog.SecurityEventPage} "查询成功"
 // @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
+// @Failure 500 {object} middleware.ErrorResponse "身份装配缺失（服务端缺陷）"
 // @Router /auth/security-events [get]
 func (h *AuditLogHandler) ListSecurityEvents(c *gin.Context) {
 	h.listSecurity(c, "", h.query.ListSecurityEvents)
@@ -82,13 +83,14 @@ func (h *AuditLogHandler) ListSecurityEvents(c *gin.Context) {
 // @Produce json
 // @Security BearerAuth
 // @Param limit query int false "每页条数，默认 20，最大 100"
-// @Param offset query int false "偏移量，默认 0"
+// @Param offset query int false "偏移量，默认 0；须非负且不超过 10000，越界返回 400"
 // @Param action query []string false "按动作类型过滤，可重复传递" collectionFormat(multi)
 // @Param from query string false "起始时间（RFC3339，含该时刻）"
 // @Param to query string false "截止时间（RFC3339，不含该时刻）"
 // @Success 200 {object} middleware.SuccessResponse{data=auditlog.ActivityPage} "查询成功"
 // @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
+// @Failure 500 {object} middleware.ErrorResponse "身份装配缺失（服务端缺陷）"
 // @Router /auth/activity-logs [get]
 func (h *AuditLogHandler) ListActivityLogs(c *gin.Context) {
 	h.listActivity(c, "", h.query.ListActivity)
@@ -103,7 +105,7 @@ func (h *AuditLogHandler) ListActivityLogs(c *gin.Context) {
 // @Security BearerAuth
 // @Param user_id query string false "目标用户 ID，留空表示不限定"
 // @Param limit query int false "每页条数，默认 20，最大 100"
-// @Param offset query int false "偏移量，默认 0"
+// @Param offset query int false "偏移量，默认 0；须非负且不超过 10000，越界返回 400"
 // @Param status query string false "按结果状态过滤" Enums(SUCCESS, FAILED)
 // @Param action query []string false "按事件类型过滤，可重复传递" collectionFormat(multi)
 // @Param from query string false "起始时间（RFC3339，含该时刻）"
@@ -112,6 +114,7 @@ func (h *AuditLogHandler) ListActivityLogs(c *gin.Context) {
 // @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
 // @Failure 403 {object} middleware.ErrorResponse "非管理员"
+// @Failure 500 {object} middleware.ErrorResponse "身份装配缺失（服务端缺陷）"
 // @Router /admin/security-events [get]
 func (h *AuditLogHandler) ListSecurityEventsForAdmin(c *gin.Context) {
 	h.listSecurity(c, queryParam(c, "user_id"), h.query.ListSecurityEventsForAdmin)
@@ -126,7 +129,7 @@ func (h *AuditLogHandler) ListSecurityEventsForAdmin(c *gin.Context) {
 // @Security BearerAuth
 // @Param user_id query string false "目标用户 ID，留空表示不限定"
 // @Param limit query int false "每页条数，默认 20，最大 100"
-// @Param offset query int false "偏移量，默认 0"
+// @Param offset query int false "偏移量，默认 0；须非负且不超过 10000，越界返回 400"
 // @Param action query []string false "按动作类型过滤，可重复传递" collectionFormat(multi)
 // @Param from query string false "起始时间（RFC3339，含该时刻）"
 // @Param to query string false "截止时间（RFC3339，不含该时刻）"
@@ -134,6 +137,7 @@ func (h *AuditLogHandler) ListSecurityEventsForAdmin(c *gin.Context) {
 // @Failure 400 {object} middleware.ErrorResponse "查询参数非法"
 // @Failure 401 {object} middleware.ErrorResponse "未认证"
 // @Failure 403 {object} middleware.ErrorResponse "非管理员"
+// @Failure 500 {object} middleware.ErrorResponse "身份装配缺失（服务端缺陷）"
 // @Router /admin/activity-logs [get]
 func (h *AuditLogHandler) ListActivityLogsForAdmin(c *gin.Context) {
 	h.listActivity(c, queryParam(c, "user_id"), h.query.ListActivityForAdmin)
@@ -289,19 +293,34 @@ func toQueryAppError(err error) error {
 		return translated
 	}
 
-	switch {
-	case errors.Is(err, auditlog.ErrMissingActor):
-		return appErrors.NewAppError(
-			appErrors.ErrCodeSystemInvalidRequest,
-			"Authenticated identity is required to query logs",
-			http.StatusBadRequest,
-		)
-	case errors.Is(err, audit.ErrInvalidStatus):
+	if translated, ok := toAssemblyAppError(err); ok {
+		return translated
+	}
+
+	if errors.Is(err, audit.ErrInvalidStatus) {
 		return appErrors.NewAppError(
 			appErrors.ErrCodeSystemInvalidRequest, "status must be SUCCESS or FAILED", http.StatusBadRequest)
-	default:
-		return err
 	}
+
+	return err
+}
+
+// toAssemblyAppError 翻译"需要执行者身份却拿不到"的装配缺陷，多个 handler 共用。
+//
+// 这类错误（pkg/errors.ErrMissingActor）拦的不是客户端输入：路由全部排在
+// 鉴权之后，能走到这里只可能是装配漏传了已认证身份。报 400 会把客户端引向
+// "我的请求哪里写错了"的死胡同，真正的排障方向在启动参数与路由接线里；
+// 统一定成 500，与 user.go 里 SetUserRole 已确立的口径合流，两处不再各翻一份。
+func toAssemblyAppError(err error) (error, bool) {
+	if !errors.Is(err, appErrors.ErrMissingActor) {
+		return nil, false
+	}
+
+	return appErrors.NewAppError(
+		appErrors.ErrCodeSystemInternal,
+		"Internal server error",
+		http.StatusInternalServerError,
+	), true
 }
 
 // toConditionAppError 翻译 domain/shared 的查询条件哨兵（分页越界、时间区间方向、过滤项超限）。
@@ -315,6 +334,21 @@ func toConditionAppError(err error) (error, bool) {
 		return appErrors.NewAppError(
 			appErrors.ErrCodeSystemInvalidRequest,
 			fmt.Sprintf("limit must not exceed %d", shared.MaxPageSize),
+			http.StatusBadRequest,
+		), true
+	case errors.Is(err, shared.ErrPageOffsetExceeded):
+		// 深分页上限与条数上限同为一类请求条件错误，落到同一个 400 口径：
+		// 缺这个 case 时新哨兵会一路透传到统一中间件变成 500，把"页码太深"报成服务端故障
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest,
+			fmt.Sprintf("offset must not exceed %d", shared.MaxOffset),
+			http.StatusBadRequest,
+		), true
+	case errors.Is(err, shared.ErrPageOffsetNegative):
+		// 负偏移与越界同为非法参数，领域层不再静默 clamp，这里保持同口径 400
+		return appErrors.NewAppError(
+			appErrors.ErrCodeSystemInvalidRequest,
+			"offset must not be negative",
 			http.StatusBadRequest,
 		), true
 	case errors.Is(err, shared.ErrTimeRangeInverted):

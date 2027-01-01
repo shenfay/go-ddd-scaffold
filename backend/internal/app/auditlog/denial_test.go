@@ -156,3 +156,47 @@ func (r *failingAuditRepo) Save(context.Context, *audit.AuditLog) error { return
 func (r *failingAuditRepo) List(context.Context, audit.Query) ([]*audit.AuditLog, int64, error) {
 	return nil, 0, nil
 }
+
+// TestDenialRecorderRegistersKeyOnlyAfterWriteSuccess 去重键只在审计写入成功后才登记。
+//
+// 写失败时键必须不存在，否则同一人在 60s 窗口内的后续越权会“既没落审计也被抑制”：
+// 去重是限流，但丢失一条安全事件比多记一条严重。因此写失败后下一次仍会调 repo。
+func TestDenialRecorderRegistersKeyOnlyAfterWriteSuccess(t *testing.T) {
+	ctx := context.Background()
+	repo := &countingAuditRepo{err: errors.New("disk full")}
+	d := newDenialRecorder(repo)
+	denial := adminDenial("user-1", "/api/v1/admin/users")
+	key := joinDenialKey("user-1", DenialScopeAdmin, "/api/v1/admin/users")
+
+	d.RecordAccessDenied(ctx, denial)
+	assert.Equal(t, 1, repo.calls, "首次尝试应调用一次写入")
+	assert.NotContains(t, d.seen, key, "写失败不得占住去重窗口")
+
+	// 窗口未过，但因为上次没落成功，下一次仍会尝试落审计
+	d.RecordAccessDenied(ctx, denial)
+	assert.Equal(t, 2, repo.calls, "写失败后下一次同类越权仍会尝试落审计")
+
+	// 恢复写入：成功后键才被登记，随后的重复才被去重吞掉
+	repo.err = nil
+	d.RecordAccessDenied(ctx, denial)
+	assert.Equal(t, 3, repo.calls)
+	assert.Contains(t, d.seen, key, "写成功后才登记去重键")
+
+	d.RecordAccessDenied(ctx, denial)
+	assert.Equal(t, 3, repo.calls, "写成功进入窗口后，重复才应被去重")
+}
+
+// countingAuditRepo 可切换写入结果并记录调用次数的仓储替身
+type countingAuditRepo struct {
+	err   error
+	calls int
+}
+
+func (r *countingAuditRepo) Save(context.Context, *audit.AuditLog) error {
+	r.calls++
+	return r.err
+}
+
+func (r *countingAuditRepo) List(context.Context, audit.Query) ([]*audit.AuditLog, int64, error) {
+	return nil, 0, nil
+}

@@ -33,7 +33,7 @@ func TestCreateUserNormalizesEmailAndPublishes(t *testing.T) {
 	svc, bus := newTestService(repo)
 
 	summary, err := svc.CreateUser(context.Background(), CreateUserCommand{
-		Email: "  New@Example.COM ", Password: "Password123!",
+		Email: "  New@Example.COM ", Password: "Password123!", ActorID: "admin-1",
 	})
 	require.NoError(t, err)
 
@@ -44,6 +44,30 @@ func TestCreateUserNormalizesEmailAndPublishes(t *testing.T) {
 	registers := collected[*user.UserRegistered](bus)
 	require.Len(t, registers, 1)
 	assert.Equal(t, "new@example.com", registers[0].Email, "事件带的是归一后的邮箱，否则审计与真实账号对不上")
+	// 管理端建号的受益人与执行者是两个人：丢了 actor 就抹掉了唯一的问责线索
+	assert.Equal(t, "admin-1", registers[0].ActorID, "审计必须能回答这个账号是谁开的")
+}
+
+// TestCreateUserRequiresActor 缺执行者身份直接拒绝，而不是静默建出一个无主账号。
+//
+// 路由只在鉴权之后调用本方法，空 actor 只可能是服务端忘了从上下文注入，
+// 属于装配缺陷，必须在落库前拦住——账号一旦建成再补审计已经来不及。
+func TestCreateUserRequiresActor(t *testing.T) {
+	repo := newFakeRepo()
+	svc, bus := newTestService(repo)
+
+	_, err := svc.CreateUser(context.Background(), CreateUserCommand{
+		Email: "ghost@example.com", Password: "Password123!",
+	})
+	assert.ErrorIs(t, err, ErrMissingActor)
+	assert.Zero(t, len(repo.users), "被拒的建号不得落库")
+	assert.Empty(t, collected[*user.UserRegistered](bus))
+
+	// 空白同样算缺失：只存空串的执行者在审计里与没有执行者无法区分
+	_, err = svc.CreateUser(context.Background(), CreateUserCommand{
+		Email: "ghost@example.com", Password: "Password123!", ActorID: "   ",
+	})
+	assert.ErrorIs(t, err, ErrMissingActor)
 }
 
 func TestCreateUserRejectsExistingEmail(t *testing.T) {
@@ -53,7 +77,7 @@ func TestCreateUserRejectsExistingEmail(t *testing.T) {
 	svc, bus := newTestService(repo)
 
 	_, err := svc.CreateUser(context.Background(), CreateUserCommand{
-		Email: "alice@example.com", Password: "Password123!",
+		Email: "alice@example.com", Password: "Password123!", ActorID: "admin-1",
 	})
 	assert.ErrorIs(t, err, userErr.ErrEmailAlreadyExists)
 	assert.Empty(t, collected[*user.UserRegistered](bus), "被拒的建号不得留下注册事件")
@@ -66,7 +90,7 @@ func TestCreateUserPropagatesRepoError(t *testing.T) {
 
 	// 并发双双通过预检时，唯一约束的冲突由仓储翻译后原样透出（落到 409 而非 500）
 	_, err := svc.CreateUser(context.Background(), CreateUserCommand{
-		Email: "new@example.com", Password: "Password123!",
+		Email: "new@example.com", Password: "Password123!", ActorID: "admin-1",
 	})
 	assert.ErrorIs(t, err, userErr.ErrEmailAlreadyExists)
 }
@@ -75,7 +99,9 @@ func TestCreateUserRejectsWeakPassword(t *testing.T) {
 	repo := newFakeRepo()
 	svc, _ := newTestService(repo)
 
-	_, err := svc.CreateUser(context.Background(), CreateUserCommand{Email: "a@b.com", Password: "short"})
+	_, err := svc.CreateUser(context.Background(), CreateUserCommand{
+		Email: "a@b.com", Password: "short", ActorID: "admin-1",
+	})
 	require.Error(t, err)
 	assert.Zero(t, len(repo.users), "校验失败不得留下半条记录")
 }
@@ -100,7 +126,8 @@ func TestUpdateProfileIsNoOpWhenEmailUnchanged(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "alice@example.com", dto.Email)
-	assert.Zero(t, repo.updates, "无实质变更不应写库")
+	assert.Zero(t, repo.emailUpdates, "无实质变更不应写库")
+	assert.Zero(t, repo.updates, "幂等重试不得退化为整行回写")
 	assert.Empty(t, collected[*user.UserProfileUpdated](bus))
 }
 
@@ -117,6 +144,7 @@ func TestUpdateProfileNoOpSurvivesCaseDifference(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "alice@example.com", dto.Email)
+	assert.Zero(t, repo.emailUpdates)
 	assert.Zero(t, repo.updates)
 	assert.Empty(t, collected[*user.UserProfileUpdated](bus))
 }
@@ -130,7 +158,11 @@ func TestUpdateProfilePersistsAndPublishes(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "new@example.com", dto.Email)
-	assert.Equal(t, 1, repo.updates)
+	// 单字段变更走按列写：整行 Save 会把读取之后并发登录推进的
+	// failed_attempts / locked_until 抹回快照，一次换绑邮箱就顺手给锁定的账号解了锁
+	assert.Equal(t, 1, repo.emailUpdates, "换绑只能写邮箱列")
+	assert.Zero(t, repo.updates, "认证热路径与单字段变更绝不整行回写")
+	assert.Equal(t, "new@example.com", repo.lastEmail)
 	assert.False(t, dto.EmailVerified, "换邮箱后原验证结果不再成立")
 
 	updates := collected[*user.UserProfileUpdated](bus)
@@ -149,7 +181,8 @@ func TestUpdateProfileRejectsTakenEmail(t *testing.T) {
 		UserID: "u-1", Email: "TAKEN@example.com",
 	})
 	assert.ErrorIs(t, err, userErr.ErrEmailAlreadyExists)
-	assert.Zero(t, repo.updates, "被拒的换绑不得改动账号")
+	assert.Zero(t, repo.emailUpdates, "被拒的换绑不得改动账号")
+	assert.Zero(t, repo.updates)
 	assert.Empty(t, collected[*user.UserProfileUpdated](bus))
 }
 

@@ -62,6 +62,12 @@ func TestValidateEmailRejects(t *testing.T) {
 		{"缺少域名", "alice@"},
 		{"多个 @", "alice@bar@example.com"},
 		{"超长", strings.Repeat("a", 250) + "@example.com"},
+		// 以下四种都是 mail.ParseAddress 能“解析成功”但不是裸 addr-spec 的形态：
+		// 它们会让同一个人过一次归一与不过归一得到两个不同的值，账号归属随调用路径漂移
+		{"带显示名", "Foo Bar <foo@bar.com>"},
+		{"尖括号包地址", "<foo@bar.com>"},
+		{"引号本地部分", "\"foo bar\"@example.com"},
+		{"尾部注释", "foo@bar.com (ICL comment)"},
 	}
 
 	for _, tc := range cases {
@@ -69,6 +75,47 @@ func TestValidateEmailRejects(t *testing.T) {
 			_, err := ValidateEmail(tc.input)
 			assert.Error(t, err)
 		})
+	}
+}
+
+// TestValidateEmailIsIdempotent 归一必须可反复执行：ValidateEmail(n) == n。
+//
+// 不幂等时，“注册写入”与“登录查库”两条路径会各自归一出不一致的值，
+// 唯一索引拦不住同一个 mailbox 开两个账号，而审计主体与封禁全会对不上。
+func TestValidateEmailIsIdempotent(t *testing.T) {
+	inputs := []string{
+		"alice@example.com",
+		"  Alice@Example.COM ",
+		"ROOT@EXAMPLE.COM",
+		"a+b@sub.example.co.uk",
+		"_first@192.0.2.1",
+	}
+
+	for _, in := range inputs {
+		once, err := ValidateEmail(in)
+		require.NoError(t, err, "基线输入应合法: %q", in)
+
+		twice, err := ValidateEmail(once)
+		require.NoError(t, err, "归一结果必须能再过一次校验: %q", once)
+		assert.Equal(t, once, twice, "归一 %q 不幂等", in)
+	}
+}
+
+// TestValidateEmailRejectsOpaqueForms 被拒的复合形态不得“退化成可用地址”。
+//
+// 如果带显示名的输入被默默裁剪成 addr-spec，调用方拿不到任何失败信号，
+// 一个粘贴成 "张三 <z@example.com>" 的注册就会凭空造出一个与输入不同的账号。
+func TestValidateEmailRejectsOpaqueForms(t *testing.T) {
+	for _, in := range []string{
+		"Foo Bar <foo@bar.com>",
+		"<foo@bar.com>",
+		"\"foo bar\"@example.com",
+		"foo@bar.com (comment)",
+		"foo (comment)@bar.com",
+	} {
+		got, err := ValidateEmail(in)
+		assert.Error(t, err, "复合形态 %q 应被拒绝", in)
+		assert.Empty(t, got, "拒绝时必须交回空值，不能静默递一个“裁好的”地址")
 	}
 }
 
@@ -118,4 +165,44 @@ func TestUpdateEmailRequiresReverification(t *testing.T) {
 	original := u.Email
 	assert.Error(t, u.UpdateEmail("not-an-email"))
 	assert.Equal(t, original, u.Email, "校验失败不得留下半截更新")
+}
+
+// TestValidateEmailNFKC 全角/兼容字符经 NFKC 归一后必须与 ASCII 写法收敛为
+// 同一身份：不归一时两者会在 unique 索引里占两个账号（同一 mailbox 双身份，
+// 封禁、审计主体全部对不上）。
+func TestValidateEmailNFKC(t *testing.T) {
+	full, err := ValidateEmail("ｆｏｏ＠ｅｘａｍｐｌｅ．ｃｏｍ")
+	require.NoError(t, err)
+	assert.Equal(t, "foo@example.com", full)
+
+	// 归一结果再过一次校验必须原样保持
+	again, err := ValidateEmail(full)
+	require.NoError(t, err)
+	assert.Equal(t, full, again, "NFKC 归一 %q 不幂等", full)
+}
+
+// TestValidateEmailRejectsConfusables 同形异义仿冒：拉丁与西里尔/希腊混排的
+// 地址肉眼几乎无法分辨，必须拦在落库之前；整体单一非拉丁文字系统则放行，
+// 保证合法的国际化邮箱不被误伤。
+func TestValidateEmailRejectsConfusables(t *testing.T) {
+	rejected := []string{
+		"mike@раypal.com",    // 西里尔 р/а + 拉丁 ypal
+		"mike@pаypal.com",    // 单个西里尔 а 混进拉丁域名
+		"shop@micrοsoft.com", // 希腊 ο 冒充拉丁 o
+		"mіke@example.com",   // 西里尔 і 混在拉丁本地部分
+	}
+	for _, in := range rejected {
+		got, err := ValidateEmail(in)
+		assert.Error(t, err, "混排仿冒地址应被拒绝: %q -> %q", in, got)
+		assert.Empty(t, got, "拒绝时不得返回半成品地址: %q", in)
+	}
+
+	// 纯单一文字系统的地址必须放行
+	for _, in := range []string{
+		"ипатий@пример.рф",
+		"δοκιμη@ελληνικα.με",
+	} {
+		_, err := ValidateEmail(in)
+		assert.NoError(t, err, "单一文字系统的合法地址不应被误伤: %q", in)
+	}
 }

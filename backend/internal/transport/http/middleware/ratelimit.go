@@ -134,19 +134,33 @@ func (rl *RateLimiter) cleanup(now time.Time) {
 	}
 }
 
-// RateLimit 速率限制中间件；rl 为 nil 时直通，便于用配置关闭限流
+// RateLimit 速率限制中间件；rl 为 nil 时直通，便于用配置关闭限流。
+//
+// skipPaths 命中的请求直接放行且不消耗令牌：探活与指标抓取属于基础设施
+// 流量，与业务请求共用同一桶会被 429 掉——Prometheus 5s 抓取加编排器探活
+// 远超分钟配额，被拒后容器会被判定不健康触发重启，故障方向还会查错到业务侧。
 //
 // 只写入 c.Error 并 Abort，响应体由 ErrorHandling 中间件统一渲染，
 // 保证 429 也带 trace_id 与标准 code。
-func RateLimit(rl *RateLimiter) gin.HandlerFunc {
+func RateLimit(rl *RateLimiter, skipPaths ...string) gin.HandlerFunc {
 	if rl == nil {
 		return func(c *gin.Context) { c.Next() }
+	}
+
+	skip := make(map[string]struct{}, len(skipPaths))
+	for _, path := range skipPaths {
+		skip[path] = struct{}{}
 	}
 
 	// 约等于一个令牌补充周期
 	retryAfter := retryAfterSeconds(rl.rate)
 
 	return func(c *gin.Context) {
+		if _, ignored := skip[c.Request.URL.Path]; ignored {
+			c.Next()
+			return
+		}
+
 		if rl.allow(c.ClientIP()) {
 			c.Next()
 			return

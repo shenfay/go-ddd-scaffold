@@ -1,8 +1,10 @@
 package audit
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,6 +66,58 @@ func TestFromRequest(t *testing.T) {
 	assert.Empty(t, bare.Device)
 	assert.Empty(t, bare.Browser)
 	assert.Empty(t, bare.OS)
+}
+
+// TestFromRequestTruncatesLongUserAgent 超长 UA 必须截断到列宽内，而不是让 INSERT 报错。
+//
+// UA 完全由客户端控制：audit_logs.user_agent 是 varchar(500)，超长值会让写入报
+// 22001，worker 的 fanOut 遇错短路，于是这一次请求的审计与活动记录同时消失——
+// 攻击者只要故意发长 UA 就能挑选“不被记录”的请求。
+func TestFromRequestTruncatesLongUserAgent(t *testing.T) {
+	long := strings.Repeat("a", MaxUserAgentLength+800)
+
+	l := NewFailed("u1", "a@b.com", "AUTH.LOGIN.FAILED").FromRequest("203.0.113.9", long)
+	assert.Len(t, l.UserAgent, MaxUserAgentLength, "落库长度必须不超过列宽")
+	assert.True(t, utf8.ValidString(l.UserAgent), "截断结果必须是合法 UTF-8")
+}
+
+// TestFromRequestTruncatesOnRuneBoundary 截断必须退回完整字符边界。
+//
+// 直接 s[:500] 可能切在三字节汉字中间，留下一个非法 UTF-8 尾字节；
+// PG 对非法字节序列报 22021，等于把“超长”换成另一个写入失败。
+func TestFromRequestTruncatesOnRuneBoundary(t *testing.T) {
+	// 前缀凑到 499 字节，再叠一个三字节字符：唯一合法边界是 499 或 502
+	prefix := strings.Repeat("x", MaxUserAgentLength-1)
+	long := prefix + "中文测试" + strings.Repeat("y", 100)
+
+	l := NewFailed("u1", "a@b.com", "AUTH.LOGIN.FAILED").FromRequest("203.0.113.9", long)
+	assert.Equal(t, prefix, l.UserAgent, "不得留下半个字符")
+	assert.True(t, utf8.ValidString(l.UserAgent))
+	assert.LessOrEqual(t, len(l.UserAgent), MaxUserAgentLength)
+}
+
+// TestFromRequestParsesBeforeTruncation 解析用截断前的原始串。
+//
+// 识别特征常堆在 UA 尾部（机型号、like Gecko），先截再解析会把能认出来的设备
+// 误判成 Unknown；而审计真正需要的是“认得准”而非“存得全”。
+func TestFromRequestParsesBeforeTruncation(t *testing.T) {
+	iphoneUA := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
+	padded := iphoneUA + strings.Repeat("0", MaxUserAgentLength)
+
+	l := NewSuccess("u1", "a@b.com", "AUTH.LOGIN").FromRequest("203.0.113.9", padded)
+	assert.Equal(t, "mobile", l.Device, "尾部填充不得抹掉设备识别")
+	assert.NotEmpty(t, l.Browser)
+	assert.NotEmpty(t, l.OS)
+	assert.Len(t, l.UserAgent, MaxUserAgentLength)
+}
+
+// TestFromRequestEmptyUserAgent 空 UA 直接短路：相关列留空。
+func TestFromRequestEmptyUserAgent(t *testing.T) {
+	l := NewFailed("u1", "a@b.com", "AUTH.LOGIN.FAILED").FromRequest("198.51.100.7", "")
+	assert.Empty(t, l.UserAgent)
+	assert.Empty(t, l.Device)
+	assert.Empty(t, l.Browser)
+	assert.Empty(t, l.OS)
 }
 
 // TestWithMetadataGuards 空 key 被忽略；nil map 惰性初始化。

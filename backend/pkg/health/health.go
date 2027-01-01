@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -66,6 +67,9 @@ type Handler struct {
 	db          *gorm.DB
 	redis       *redis.Client
 	asynq       *asynq.Inspector
+	// queueName 队列检查使用的物理队列名。本包不得反向依赖 internal，
+	// 不做部署前缀换算；由装配方经 messaging.PhysicalQueue 计算后传入。
+	queueName string
 }
 
 // NewHandler 创建健康检查 Handler
@@ -90,6 +94,16 @@ func NewHandlerWithAsynq(db *gorm.DB, redisClient *redis.Client, asynqInspector 
 	}
 }
 
+// WithQueueName 指定队列检查的物理队列名，链式调用。
+//
+// 这里刻意不内置"default"兜底：两套部署共用同一个 Redis 实例时，
+// 裸逻辑名探的是另一套部署（或根本不存在）的键，积压告警会永远静默。
+// 未指定时队列检查直接报错，把"装配漏传"显式抖出来而不是假绿。
+func (h *Handler) WithQueueName(name string) *Handler {
+	h.queueName = strings.TrimSpace(name)
+	return h
+}
+
 // RegisterRoutes 注册路由
 func (h *Handler) RegisterRoutes(router gin.IRouter) {
 	router.GET("/health", h.HandleHealth)
@@ -110,16 +124,20 @@ func (h *Handler) HandleHealth(c *gin.Context) {
 		Checks:      ComponentChecks{},
 	}
 
-	// 检查数据库
-	response.Checks.Database = h.checkDatabase(ctx)
-	if response.Checks.Database.Status == StatusError {
-		response.Status = StatusError
+	// 检查数据库（未装配时跳过，不参与总体判定）
+	if h.db != nil {
+		response.Checks.Database = h.checkDatabase(ctx)
+		if response.Checks.Database.Status == StatusError {
+			response.Status = StatusError
+		}
 	}
 
 	// 检查 Redis
-	response.Checks.Redis = h.checkRedis(ctx)
-	if response.Checks.Redis.Status == StatusError {
-		response.Status = StatusError
+	if h.redis != nil {
+		response.Checks.Redis = h.checkRedis(ctx)
+		if response.Checks.Redis.Status == StatusError {
+			response.Status = StatusError
+		}
 	}
 
 	// 检查 Asynq（如果配置了）
@@ -130,7 +148,13 @@ func (h *Handler) HandleHealth(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, response)
+	// 依赖故障时状态码必须与结论一致：Body 里写着 error 却回 200，
+	// 探活方（curl -f / k8s httpGet）只看状态码，故障会被 200 完全掩盖。
+	status := http.StatusOK
+	if response.Status == StatusError {
+		status = http.StatusServiceUnavailable
+	}
+	c.JSON(status, response)
 }
 
 // HandleLive Liveness 探针（只检查服务是否存活）
@@ -147,24 +171,55 @@ func (h *Handler) HandleReady(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 
-	// 检查数据库连接
-	dbErr := h.checkDBConnection(ctx)
+	// 检查数据库连接（句柄未装配时跳过：就绪判定退化为仅存活检查）
+	var dbErr error
+	if h.db != nil {
+		dbErr = h.checkDBConnection(ctx)
+	}
 
 	// 检查 Redis 连接
-	_, redisErr := h.checkRedisConnection(ctx)
+	var redisErr error
+	if h.redis != nil {
+		_, redisErr = h.checkRedisConnection(ctx)
+	}
 
-	if dbErr != nil || redisErr != nil {
+	// 检查队列（仅当装配了巡检器；未指定队列名时直接报错，不假绿）
+	var queueErr error
+	if h.asynq != nil {
+		if h.queueName == "" {
+			queueErr = fmt.Errorf("queue name is not configured: pass the physical name computed by the wiring layer")
+		} else if _, err := h.asynq.GetQueueInfo(h.queueName); err != nil {
+			queueErr = fmt.Errorf("failed to get queue info: %w", err)
+		}
+	}
+
+	if dbErr != nil || redisErr != nil || queueErr != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"status":    "not_ready",
 			"timestamp": time.Now().UTC().Format(time.RFC3339),
 			"database": func() string {
+				if h.db == nil {
+					return "not_configured"
+				}
 				if dbErr != nil {
 					return "unhealthy"
 				}
 				return "healthy"
 			}(),
 			"redis": func() string {
+				if h.redis == nil {
+					return "not_configured"
+				}
 				if redisErr != nil {
+					return "unhealthy"
+				}
+				return "healthy"
+			}(),
+			"queue": func() string {
+				if h.asynq == nil {
+					return "not_configured"
+				}
+				if queueErr != nil {
 					return "unhealthy"
 				}
 				return "healthy"
@@ -275,8 +330,17 @@ func (h *Handler) checkAsynq(ctx context.Context) *AsynqHealth {
 		return nil
 	}
 
+	// 队列名由装配方传入（物理名含部署前缀），本包不内置逻辑名兜底：
+	// 探错一套部署的键不是"检查不严格"，是"检查永远静默通过"
+	if h.queueName == "" {
+		return &AsynqHealth{
+			Status: StatusError,
+			Error:  "queue name is not configured: pass the physical name computed by the wiring layer",
+		}
+	}
+
 	// 获取队列信息
-	info, err := h.asynq.GetQueueInfo("default")
+	info, err := h.asynq.GetQueueInfo(h.queueName)
 	if err != nil {
 		return &AsynqHealth{
 			Status: StatusError,

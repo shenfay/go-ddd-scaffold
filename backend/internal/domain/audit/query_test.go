@@ -75,11 +75,17 @@ func TestQueryNormalize(t *testing.T) {
 // TestQueryNormalizeIsNonMutating Normalize 返回副本而不改写入参：
 // 调用方据此仍可拿到原始请求值用于回显与日志，排查时不会被"已被改过的条件"误导。
 func TestQueryNormalizeIsNonMutating(t *testing.T) {
-	in := Query{UserID: " u1 ", Page: shared.Page{Limit: -1, Offset: -5}}
+	in := Query{UserID: " u1 ", Page: shared.Page{Limit: -1, Offset: 5}}
 	_, err := in.Normalize()
 	require.NoError(t, err)
 
 	assert.Equal(t, " u1 ", in.UserID)
 	assert.Equal(t, -1, in.Page.Limit)
-	assert.Equal(t, -5, in.Page.Offset)
+	assert.Equal(t, 5, in.Page.Offset)
+
+	// 报错路径同样不得污染入参：负偏移现在显式拒绝，但回显原始值的契约不变
+	bad := Query{UserID: " u1 ", Page: shared.Page{Limit: 10, Offset: -5}}
+	_, err = bad.Normalize()
+	assert.ErrorIs(t, err, shared.ErrPageOffsetNegative)
+	assert.Equal(t, -5, bad.Page.Offset)
 }

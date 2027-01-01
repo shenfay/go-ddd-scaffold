@@ -1,8 +1,6 @@
 package user
 
 import (
-	"time"
-
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
 	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
@@ -58,14 +56,8 @@ type AdminUserPage struct {
 	Offset int                `json:"offset"`
 }
 
-// formatOptionalRFC3339 把可空时间转成 RFC3339；nil 转为空串（配合 omitempty 直接消失）
-func formatOptionalRFC3339(t *time.Time) string {
-	if t == nil {
-		return ""
-	}
-
-	return utils.FormatRFC3339(*t)
-}
+// 可空时间的格式化统一用 utils.FormatRFC3339Optional：与 authentication 包共享
+// 单一实现，避免两个应用服务包各自维护一套 nil/空串约定后漂移。
 
 // toUserDTO 实体转自持视图
 //
@@ -78,7 +70,7 @@ func toUserDTO(u *user.User) *UserDTO {
 		Email:         u.Email,
 		EmailVerified: u.EmailVerified,
 		Locked:        u.IsLocked(),
-		LastLoginAt:   formatOptionalRFC3339(u.LastLoginAt),
+		LastLoginAt:   utils.FormatRFC3339Optional(u.LastLoginAt),
 		CreatedAt:     utils.FormatRFC3339(u.CreatedAt),
 		UpdatedAt:     utils.FormatRFC3339(u.UpdatedAt),
 	}

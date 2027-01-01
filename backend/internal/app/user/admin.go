@@ -7,6 +7,7 @@ import (
 
 	"github.com/shenfay/go-ddd-scaffold/internal/app/appevent"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
+	pkgerrors "github.com/shenfay/go-ddd-scaffold/pkg/errors"
 	userErr "github.com/shenfay/go-ddd-scaffold/pkg/errors/user"
 	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
 )
@@ -15,7 +16,10 @@ import (
 //
 // 与审计查询侧同理：这条断言拦的不是客户端（路由已在鉴权之后），而是"忘记传身份"的调用方。
 // 角色变更若允许匿名执行者，审计表里就会出现"有人被提权但查不到是谁提的"的断链记录。
-var ErrMissingActor = errors.New("operation actor is required")
+//
+// 实体定义在 pkg/errors，本包只保留导出别名：既有调用方的 errors.Is(user.ErrMissingActor)
+// 与对外导入名不变，但全仓只剩一条哨兵，不会再出现"名字相同、errors.Is 为 false"的分裂。
+var ErrMissingActor = pkgerrors.ErrMissingActor
 
 // AdminUserSummary / AdminUserPage 定义在 dto.go，与其他视图对象同处一地。
 
@@ -46,7 +50,8 @@ func (s *Service) ListUsers(ctx context.Context, q user.UserQuery) (*AdminUserPa
 //
 // actorID 必须是已通过管理员校验的当前登录者；本方法不重复判定权限（判定只在一处发生），
 // 但坚持要求执行者身份，否则审计记录会失去取证价值。
-// 返回 changed=false 的情况（目标已是该角色）不落库也不发事件，让幂等重试保持无痕。
+// 幂等重试（目标已是该角色）不落库也不发事件，判定依据是仓储锁内回传的真实前值，
+// 让重试保持无痕。
 func (s *Service) SetUserRole(ctx context.Context, actorID, targetUserID string, role user.Role) (*AdminUserSummary, error) {
 	if strings.TrimSpace(actorID) == "" {
 		return nil, ErrMissingActor
@@ -65,43 +70,26 @@ func (s *Service) SetUserRole(ctx context.Context, actorID, targetUserID string,
 		return nil, err
 	}
 
-	// 幂等短路：目标已是该角色时不落库也不发事件，
-	// 否则审计时间线会被重试灌满第二条"角色变更"，分不清哪一次是真的提权
-	if target.Role == role {
-		return ToAdminUserSummary(target), nil
+	// 降级守卫、角色写入与幂等判定都在同一个临界区内完成。此前"已是目标角色"
+	// 的短路靠 app 层的聚合快照判定，但快照在竞态下会过期：要么把已被别处
+	// 改过的目标误短路成漏写，要么让审计事件带着失真的 From 自环。
+	// 仓储在锁内回传真实前值，守卫失败时返回领域哨兵 user.ErrLastAdmin，由接入层映射为 409。
+	previous, err := s.userRepo.SetUserRoleGuarded(ctx, target.ID, role)
+	if err != nil {
+		return nil, err
 	}
 
-	// 降级守卫必须排在实体变更之前：一旦改完再判，被拒的那次会把内存实体
-	// 留在新角色上；而仓储若复用同一实例（缓存或批量重建），脏实体就能绕过守卫落库。
-	// 模板项目没有自助提权入口，真正跌进"再无管理员"只能靠裸 SQL 恢复，
-	// 往往意味着工单与停服，宁可拒绝这一次操作。
-	if target.Role.IsAdmin() && !role.IsAdmin() {
-		admins, err := s.userRepo.CountByRole(ctx, user.RoleAdmin)
-		if err != nil {
-			return nil, err
-		}
-		if admins <= 1 {
-			return nil, user.ErrLastAdmin
-		}
-	}
-
-	// changed 已由上面的幂等短路保证为 true，这里只取错误：
-	// 角色写入与 UpdatedAt 仍由聚合自己完成，应用层不直接改实体字段
-	previous := target.Role
+	// 写入成功后才推进内存聚合：反过来的话，被守卫拒绝的那一次会把实体
+	// 留在新角色上，仓储一旦复用同一实例（缓存或批量重建）就能绕过守卫落库。
 	if _, err := target.GrantRole(role); err != nil {
 		return nil, err
 	}
 
-	// 只回写角色列：此刻手里的 target 是一次读取的快照，整行 UPDATE 会把
-	// 并发登录刚刚写入的 failed_attempts / locked_until 抹回读取时的值，
-	// 相当于一次提权请求顺手帮人解了锁定
-	if err := s.userRepo.UpdateRole(ctx, target.ID, role); err != nil {
-		return nil, err
+	// 幂等重试（DB 本就是目标角色）没有产生任何变化，不发事件；
+	// 事件的 From 用事务内真实前值而非快照，竞态下审计记录依然可信
+	if previous != role {
+		appevent.TryPublish(ctx, s.eventBus, user.NewUserRoleChangedEvent(target.ID, target.Email, actorID, previous, role))
 	}
-
-	// From 必须取变更前捕获的 previous：GrantRole 已就地改写了 target.Role，
-	// 重读一次只会得到 From==To 的自环记录，恰好丢掉了审计唯一关心的"从哪来"
-	appevent.TryPublish(ctx, s.eventBus, user.NewUserRoleChangedEvent(target.ID, target.Email, actorID, previous, role))
 
 	return ToAdminUserSummary(target), nil
 }

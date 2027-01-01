@@ -9,10 +9,19 @@ import (
 	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 )
 
+// enqueuer 桥接器需要的最小入队能力。
+//
+// 具体依赖从 *asynq.Client 收窄为一个方法接口：asynq.Client 天然满足它，
+// 装配处（NewBridge 形参、cmd/api）无需改动；而单测可以塞入替身，
+// 断言队列映射、MaxRetry 分支与物理队列名换算，不必启真 Redis。
+type enqueuer interface {
+	EnqueueContext(ctx context.Context, task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
+}
+
 // DomainToIntegrationBridge 领域事件到集成事件的桥接器
 // 订阅 InProcessBus 中的领域事件，转换为 Asynq 集成任务入队
 type DomainToIntegrationBridge struct {
-	client    *asynq.Client
+	client    enqueuer
 	queueMap  map[constants.EventName]constants.QueueName
 	namespace string
 }

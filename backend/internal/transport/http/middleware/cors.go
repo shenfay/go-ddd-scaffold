@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	appErrors "github.com/shenfay/go-ddd-scaffold/pkg/errors"
 )
 
 // CORSConfig CORS 配置。
@@ -58,8 +60,10 @@ func (c CORSConfig) isAllowedOrigin(origin string) bool {
 // 关键约束：
 //   - 不回显任意 Origin，只在白名单命中时写具体来源，或写 "*"
 //   - 始终附加 Vary: Origin，避免 CDN 把 A 域的响应缓存给 B 域
-//   - 未命中的请求不写 CORS 头交由浏览器拦截，而不是返回 403
-//     （同源 POST 也会带 Origin 头，返回 403 会误伤自己）
+//   - 未命中的非预检请求不写 CORS 头交由浏览器拦截，而不是返回 403
+//     （同源 POST 也会带 Origin 头，返回 403 会误伤自己）；
+//     未命中的预检（OPTIONS）必须拒，但拒绝体走统一错误链路，
+//     与同层其他拒绝路径保持 code/message/trace_id 同一口径
 func CORSMiddleware(config CORSConfig) gin.HandlerFunc {
 	allowedMethods := strings.Join(config.AllowedMethods, ", ")
 	allowedHeaders := strings.Join(config.AllowedHeaders, ", ")
@@ -84,7 +88,16 @@ func CORSMiddleware(config CORSConfig) gin.HandlerFunc {
 			default:
 				// 不允许的来源：不写 CORS 头，浏览器自行拦截
 				if c.Request.Method == http.MethodOptions {
-					c.AbortWithStatus(http.StatusForbidden)
+					// 预检拒绝必须带标准信封：裸 AbortWithStatus(403) 没有
+					// code/message/trace_id，排障时连链路都对不上，与同层其他
+					// 403（RequireAdmin/RequireOwnResource）口径不一。
+					// 错误链注册在 CORS 之前（见 Middlewares），ErrorHandling 接得住。
+					c.Error(appErrors.NewAppError(
+						appErrors.ErrCodeSystemForbidden,
+						"Origin is not allowed",
+						http.StatusForbidden,
+					))
+					c.Abort()
 					return
 				}
 				c.Next()

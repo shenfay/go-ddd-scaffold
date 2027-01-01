@@ -38,14 +38,8 @@ type AccessDeniedRecorder interface {
 // denials 传 nil 时退回仅记日志（用于不需要审计链路的下游与单测）。
 func RequireAdmin(roles RoleProvider, denials AccessDeniedRecorder) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		current := CurrentUserID(c)
-		if current == "" {
-			c.Error(appErrors.NewAppError(
-				appErrors.ErrCodeSystemUnauthorized,
-				"Authentication required",
-				http.StatusUnauthorized,
-			))
-			c.Abort()
+		current, ok := RequireIdentity(c)
+		if !ok {
 			return
 		}
 
@@ -124,14 +118,8 @@ func RequireAdmin(roles RoleProvider, denials AccessDeniedRecorder) gin.HandlerF
 // 属主不匹配是水平越权（IDOR）最直接的信号，同样进审计；denials 为 nil 时只拒不记。
 func RequireOwnResource(param string, roles RoleProvider, denials AccessDeniedRecorder) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		current := CurrentUserID(c)
-		if current == "" {
-			c.Error(appErrors.NewAppError(
-				appErrors.ErrCodeSystemUnauthorized,
-				"Authentication required",
-				http.StatusUnauthorized,
-			))
-			c.Abort()
+		current, ok := RequireIdentity(c)
+		if !ok {
 			return
 		}
 

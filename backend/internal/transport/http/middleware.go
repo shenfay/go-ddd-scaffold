@@ -9,8 +9,10 @@ import (
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 )
 
-// 默认跳过的访问日志路径（探活与指标抓取噪声大）
-var defaultSkipLogging = []string{"/health", "/metrics"}
+// 默认跳过的探活与指标路径（访问日志与全局限流共用同一张表）：
+// 探活抓取频率远高于业务请求，进日志是噪声，进令牌桶会把编排器与
+// Prometheus 挤成 429，反被判定为服务不健康。
+var defaultSkipLogging = []string{"/health", "/health/live", "/health/ready", "/metrics"}
 
 // 默认请求体上限 1MB
 const defaultMaxBodySize int64 = 1 << 20
@@ -40,7 +42,8 @@ type MiddlewareConfig struct {
 //  6. BodySizeLimit
 //  7. RequestLogger —— 覆盖含被拒请求的全量访问轨迹
 //  8. Prometheus
-//  9. RateLimit     —— 放在统计之后，使被限流的请求也计入指标
+//  9. RateLimit     —— 放在统计之后，使被限流的请求也计入指标；
+//     豁免路径与访问日志同源（skipLogging），探活/抓取两端不会被一处改动漏掉
 func Middlewares(engine *gin.Engine, m *metrics.Metrics, cfg MiddlewareConfig) {
 	setTrustedProxies(engine, cfg.TrustedProxies)
 
@@ -62,7 +65,7 @@ func Middlewares(engine *gin.Engine, m *metrics.Metrics, cfg MiddlewareConfig) {
 	engine.Use(middleware.BodySizeLimit(maxBody))
 	engine.Use(middleware.RequestLogger(skipLogging...))
 	engine.Use(middleware.PrometheusMiddleware(m))
-	engine.Use(middleware.RateLimit(cfg.RateLimit))
+	engine.Use(middleware.RateLimit(cfg.RateLimit, skipLogging...))
 }
 
 // setTrustedProxies 显式声明可信代理，否则 c.ClientIP() 会采信伪造的

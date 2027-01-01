@@ -2,11 +2,11 @@ package auditlog
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/audit"
+	pkgerrors "github.com/shenfay/go-ddd-scaffold/pkg/errors"
 	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
 )
 
@@ -15,7 +15,11 @@ import (
 // 这条断言存在的意义不是拦客户端——路由已在 JWT 中间件之后——而是拦住"忘记传身份"的调用方。
 // 原实现把空 user_id 直接送进 SQL，于是接口恒返回空列表且状态码为 200，
 // 缺陷在监控与日志里完全不显形。显式报错让同类遗漏在第一次调用就暴露。
-var ErrMissingActor = errors.New("query subject is required")
+//
+// 实体定义在 pkg/errors（与建号/角色变更共用同一条哨兵），本包只保留导出别名：
+// 两侧各自 var 会让 errors.Is 在"看起来同类"的两个错误上静默返回 false，
+// 接入层的分流也就跟着失效。
+var ErrMissingActor = pkgerrors.ErrMissingActor
 
 // QueryService 审计与活动日志的查询编排。
 //

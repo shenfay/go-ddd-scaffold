@@ -59,16 +59,20 @@ func TestOccurredAtZeroKeepsConstructionTime(t *testing.T) {
 func TestQueryNormalize(t *testing.T) {
 	base := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
 
-	got, err := Query{UserID: " u1 ", Actions: []string{"USER.LOGIN", " "}, Page: shared.Page{Offset: -3}}.Normalize()
+	got, err := Query{UserID: " u1 ", Actions: []string{"USER.LOGIN", " "}, Page: shared.Page{Offset: 4}}.Normalize()
 	require.NoError(t, err)
 	assert.Equal(t, Query{
 		UserID:  "u1",
 		Actions: []string{"USER.LOGIN"},
-		Page:    shared.Page{Limit: shared.DefaultPageSize},
+		Page:    shared.Page{Limit: shared.DefaultPageSize, Offset: 4},
 	}, got)
 
 	_, err = Query{Page: shared.Page{Limit: shared.MaxPageSize + 1}}.Normalize()
 	assert.ErrorIs(t, err, shared.ErrPageLimitExceeded)
+
+	// 负偏移与越界同口径报错，不静默归零
+	_, err = Query{Page: shared.Page{Offset: -3}}.Normalize()
+	assert.ErrorIs(t, err, shared.ErrPageOffsetNegative)
 
 	_, err = Query{TimeRange: shared.TimeRange{From: base, To: base.Add(-time.Hour)}}.Normalize()
 	assert.ErrorIs(t, err, shared.ErrTimeRangeInverted)

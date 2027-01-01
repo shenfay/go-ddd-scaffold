@@ -346,7 +346,15 @@ func (s *redisSessionStore) revokeByToken(ctx context.Context, refreshToken stri
 	// 归属从明细里取；明细已过期时只能清掉反向映射与会话本身，
 	// 索引里的幽灵成员由 list 的惰性回收兜底
 	owner := ""
-	if session, err := s.get(ctx, sessionID); err == nil && session != nil {
+	session, err := s.get(ctx, sessionID)
+	if err != nil {
+		// 读失败与"键不存在"必须区分：前者是 Redis 故障，静默降级会让一次
+		// 未完成的索引清理完全不留痕迹（owner 为空时 removeMany 跳过 ZREM，
+		// 设备列表里会残留一个已撤销的幽灵成员）。仍继续撤销：令牌已消费，
+		// 不因为取不到归属就把刷新链路打断
+		logger.WithTrace(ctx).Warnw("session store: revoke failed to read session detail",
+			"session_id", sessionID, "error", err.Error())
+	} else if session != nil {
 		owner = session.UserID
 	}
 

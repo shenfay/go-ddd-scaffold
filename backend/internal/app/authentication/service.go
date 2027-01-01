@@ -13,7 +13,7 @@ import (
 	authErr "github.com/shenfay/go-ddd-scaffold/pkg/errors/auth"
 	userErr "github.com/shenfay/go-ddd-scaffold/pkg/errors/user"
 	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
-	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
+	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
 
 // 安全策略兜底默认值：直接复用领域导出的单一来源，
@@ -47,18 +47,24 @@ type Service struct {
 	userRepo     user.UserRepository
 	tokenService TokenService
 	eventBus     events.Bus
-	metrics      *metrics.Metrics
+	metrics      AuthMetrics
 	lockout      LockoutPolicy
 }
 
-// NewService 创建认证服务实例
+// NewService 创建认证服务实例。
+//
+// metrics 传 nil 时回落到 noopAuthMetrics：调用点不再判空，关闭指标是一个
+// 显式的空实现，而不是散落在各分支里的 nil 协议。
 func NewService(
 	userRepo user.UserRepository,
 	tokenService TokenService,
 	eventBus events.Bus,
-	m *metrics.Metrics,
+	m AuthMetrics,
 	lockout LockoutPolicy,
 ) *Service {
+	if m == nil {
+		m = noopAuthMetrics{}
+	}
 	return &Service{
 		userRepo:     userRepo,
 		tokenService: tokenService,
@@ -111,9 +117,7 @@ func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*ServiceAu
 	}
 
 	// 记录用户注册指标
-	if s.metrics != nil {
-		s.metrics.IncUserRegistration()
-	}
+	s.metrics.IncUserRegistration()
 
 	// 4. 签发令牌并登记会话；注册留下的会话也要能被列出与撤销，
 	//    否则该设备在“登录设备”里不可见，用户无法自助下线
@@ -123,11 +127,21 @@ func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*ServiceAu
 		DeviceType: cmd.DeviceType,
 	})
 	if err != nil {
-		return nil, err
+		// 账号已落库，此刻回退删除风更大：密码已 bcrypt 写入、其他表可能已引用该 ID，
+		// 而“注册失败”对用户而言只是“没登进去”，一个可登录的账号不是脏数据。
+		// 因此不做删除补偿，而是把状态说清：账号已建好，只需重新登录（503），
+		// 而不是返回含糊的 500 诱使用户再注册一次并撞上 409、以为账号始终未建成。
+		logger.WithTrace(ctx).Errorw("register: account created but session issuance failed",
+			"user_id", u.ID,
+			"email", u.Email,
+			"error", err.Error(),
+		)
+		return nil, authErr.NewSessionUnavailableError(err)
 	}
 
 	// 5. 发布领域事件（同步投递给桥接器，失败仅降级为日志）
-	appevent.TryPublish(ctx, s.eventBus, user.NewUserRegisteredEvent(u.ID, u.Email))
+	// actorID 传空串：自助注册的执行者就是本人，没有第三方操作者需要留痕
+	appevent.TryPublish(ctx, s.eventBus, user.NewUserRegisteredEvent(u.ID, u.Email, ""))
 
 	s.notifyEvictedSessions(ctx, u, DeviceSession{
 		IP:         cmd.IP,
@@ -154,9 +168,7 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 	email, err := user.ValidateEmail(cmd.Email)
 	if err != nil {
 		// 登录入口不向客户端区分“格式错”与“账号不存在”
-		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidEmail)
-		}
+		s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidEmail)
 		return nil, authErr.ErrInvalidCredentials
 	}
 
@@ -168,9 +180,7 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 			return nil, appErrors.NewAppError(
 				appErrors.ErrCodeSystemInternal, "Internal server error", http.StatusInternalServerError)
 		}
-		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", user.LoginFailedReasonUnknownEmail)
-		}
+		s.metrics.IncAuthFailure("password", user.LoginFailedReasonUnknownEmail)
 		// 邮箱不存在也要留审计痕迹。对外仍返回统一的凭证错误（不泄露账号存在性），
 		// 但对不存在账号的定向爆破是攻击面探测的第一手证据：只进 metric 的话，
 		// 运维只能看到一串计数，事后无法回溯是哪个 IP 在枚举哪些邮箱。
@@ -183,9 +193,7 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 
 	// 2. 检查账户是否被锁定（管理员强制锁定或临时锁定未到期）
 	if u.IsLocked() {
-		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
-		}
+		s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
 		appevent.TryPublish(ctx, s.eventBus,
 			user.NewLoginFailedEvent(u.ID, u.Email, cmd.IP, user.LoginFailedReasonAccountLocked))
 		return nil, authErr.ErrAccountLocked
@@ -193,51 +201,53 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 
 	// 3. 验证密码
 	if !u.VerifyPassword(cmd.Password) {
-		u.IncrementFailedAttempts(s.lockout.MaxFailedAttempts, s.lockout.LockoutDuration)
-		// 进入本分支前已确认账户未被锁定，因此 IsLocked() 为真即本次触发锁定
-		justLocked := u.IsLocked()
-
-		// 失败计数必须落库，否则锁定与风控形同虚设；
-		// 但落库失败不应改变对外的凭证错误语义，仅记错日志
-		if err := s.userRepo.Update(ctx, u); err != nil {
+		// 计数递增、过期锁定重新起算、有效锁定期不延长这三条判定全部交给仓储的
+		// 单条原子 UPDATE：先读后写会把两个并发爆破请求算成同一次失败（阈值永远到不了），
+		// 而整行回写会把管理员刚改的 role / locked_until 抹回本次读取的快照。
+		attempts, justLocked, recordErr := s.userRepo.RecordLoginFailure(
+			ctx, u.ID, s.lockout.MaxFailedAttempts, s.lockout.LockoutDuration)
+		if recordErr != nil {
+			// 落库失败不改变对外的凭证错误语义，仅记错日志
 			logger.WithTrace(ctx).Errorw("login: persist failed attempt failed",
 				"user_id", u.ID,
-				"error", err.Error(),
+				"error", recordErr.Error(),
 			)
 		}
 
 		// 记录认证失败指标
-		if s.metrics != nil {
-			if justLocked {
-				s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
-			} else {
-				s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidCredentials)
-			}
+		if justLocked {
+			s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
+		} else {
+			s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidCredentials)
 		}
 
 		appevent.TryPublish(ctx, s.eventBus,
 			user.NewLoginFailedEvent(u.ID, u.Email, cmd.IP, user.LoginFailedReasonInvalidCredentials))
 
+		// 不再调 u.IncrementFailedAttempts：计数与锁定的唯一权威结果是 RecordLoginFailure 的
+		// 返回结果（内存再推一次会把同一失败算两遍），且本分支以错误返回、不把聚合交给调用方
 		if justLocked {
-			var lockedUntil time.Time
-			if at := u.LockExpiresAt(); at != nil {
-				lockedUntil = *at
-			}
+			// 锁定截止时间由仓储同一事务写入，这里用同一时间源与同一时长复算，
+			// 不取 u.LockExpiresAt()：落库失败时那个值可能仍是上一轮的旧锁定
+			lockedUntil := utils.Now().Add(s.lockout.LockoutDuration)
 			appevent.TryPublish(ctx, s.eventBus,
-				user.NewAccountLockedEvent(u.ID, u.Email, cmd.IP, u.FailedAttempts, lockedUntil))
+				user.NewAccountLockedEvent(u.ID, u.Email, cmd.IP, attempts, lockedUntil))
 		}
 
-		if u.IsLocked() {
+		// 以数据库的判定为准：它才是锁定期限的权威来源，内存快照只是上一次读取的结果
+		if justLocked {
 			return nil, authErr.ErrAccountLocked
 		}
 
 		return nil, authErr.ErrInvalidCredentials
 	}
 
-	// 4. 重置失败次数，更新最后登录时间
+	// 4. 重置失败次数，更新最后登录时间（按列写，理由见 UserRepository.RecordLoginSuccess）
+	// 解引用安全的前提：上一行 UpdateLastLogin 负责把 LastLoginAt 置非 nil，
+	// 两行顺序不可调换
 	u.ResetFailedAttempts()
 	u.UpdateLastLogin()
-	if err := s.userRepo.Update(ctx, u); err != nil {
+	if err := s.userRepo.RecordLoginSuccess(ctx, u.ID, *u.LastLoginAt); err != nil {
 		return nil, err
 	}
 
@@ -253,9 +263,7 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 	}
 
 	// 记录认证成功指标
-	if s.metrics != nil {
-		s.metrics.IncAuthSuccess("password")
-	}
+	s.metrics.IncAuthSuccess("password")
 
 	// 6. 发布领域事件（同步投递给桥接器，失败仅降级为日志）
 	appevent.TryPublish(ctx, s.eventBus,
@@ -396,12 +404,24 @@ func (s *Service) RefreshToken(ctx context.Context, cmd RefreshTokenCommand) (*S
 		CreatedAt:  session.CreatedAt,
 	})
 	if err != nil {
+		// 旧令牌已在上一步被原子消费，签发失败即会话永久消失：客户端既用不了
+		// 旧的也拿不到新的，只能重新登录。这是"先消费后签发"在安全语义上的
+		// 有意取舍（重放检测信号不因补偿回写而丢失），代价必须可观测：
+		// 瞬时基础设施抖动放大成批量登出时，看板上先于工单看见
+		s.metrics.IncAuthSessionLost("refresh")
+		logger.WithTrace(ctx).Errorw("refresh: credential consumed but re-issue failed, session dropped",
+			"user_id", u.ID,
+			"session_id", session.SessionID,
+			"error", err.Error(),
+		)
 		return nil, err
 	}
 
-	// 6. 更新最后登录时间
+	// 6. 更新最后登录时间：刷新同样是一次成功的凭证使用，顺带清掉旧失败计数；
+	// 按列写而不是整行 Save，避免把并发推进的 role / locked 抹回快照。
+	// *u.LastLoginAt 的解引用由上一行 UpdateLastLogin 保证非 nil，顺序不可调换
 	u.UpdateLastLogin()
-	if err := s.userRepo.Update(ctx, u); err != nil {
+	if err := s.userRepo.RecordLoginSuccess(ctx, u.ID, *u.LastLoginAt); err != nil {
 		return nil, err
 	}
 

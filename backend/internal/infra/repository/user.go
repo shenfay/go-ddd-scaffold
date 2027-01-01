@@ -233,6 +233,12 @@ func (r *userRepository) ExistsByEmail(ctx context.Context, email string) (bool,
 	return count > 0, nil
 }
 
+// Update 整行覆盖（Save）。
+//
+// 仅限管理端"持有完整聚合、一次改多字段"的全量更新；认证热路径禁用：
+// Save 会把 PO 里所有列一起写回，而调用方手里的 u 是一次读取的快照，
+// 快照之后由并发请求推进的 failed_attempts / locked_until / role 会被抹回
+// 读取时的值（丢失更新）。登录链路请改用 RecordLoginFailure / RecordLoginSuccess。
 func (r *userRepository) Update(ctx context.Context, u *user.User) error {
 	po := ToPO(u)
 	return r.db.WithContext(ctx).Save(po).Error
@@ -306,4 +312,196 @@ func (r *userRepository) CountByRole(ctx context.Context, role user.Role) (int64
 	}
 
 	return count, nil
+}
+
+// lastAdminGuardKey advisory lock 的业务键。取名与事件/迁移标识同风格，
+// 全仓唯一即可：它只是把"最后一个管理员"这条判定串行化的把手。
+const lastAdminGuardKey = "guard:last_admin"
+
+// RecordLoginFailure 用两条 UPDATE 在同一个事务里完成失败计数与临时锁定。
+//
+// 三条判定全部下沉到 SQL，是为了与聚合侧 User.IncrementFailedAttempts 保持同一语义
+// （见该方法注释），同时避开"先读后写"的丢失更新：
+//   - 计数用 failed_attempts + 1 的列表达式递增，两个并发爆破请求各自 +1，
+//     不会都读到 4 再都写回 5（那样阈值永远到不了，锁定形同虚设）；
+//   - 临时锁定已过期（locked_until <= now）视为新一轮：计数从 1 起算、旧 locked_until 清空，
+//     否则期满后再错一次就会立刻再锁满一个周期，用户永远解不开；
+//   - 临时锁定仍在有效期（locked_until > now）时不延长，避免持续尝试把锁定期无限推后。
+//
+// 单条 UPDATE 的多个 SET 表达式都基于同一行的旧值求值，因此上面两条 CASE 判定的
+// 是"本次请求之前"的锁定状态，不会互相干扰。第二条 UPDATE 只在"当前不处于锁定期
+// 且计数已达阈值"时上锁，其 RowsAffected 就是"本次失败是否刚好触发锁定"的权威答案。
+//
+// updated_at 用 utils.Now() 而不是 now()，与其余写方法同一时间源（测试可注入时钟）。
+func (r *userRepository) RecordLoginFailure(
+	ctx context.Context,
+	userID string,
+	maxAttempts int,
+	lockoutDuration time.Duration,
+) (int, bool, error) {
+	// 兜底口径与实体一致：配置笔误不能让首次失败就锁死账号，也不能取消锁定
+	if maxAttempts <= 0 {
+		maxAttempts = user.DefaultMaxFailedAttempts
+	}
+	if lockoutDuration <= 0 {
+		lockoutDuration = user.DefaultLockoutDuration
+	}
+
+	now := utils.Now()
+	lockUntil := now.Add(lockoutDuration)
+
+	var (
+		failedAttempts int
+		justLockedOut  bool
+	)
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&UserPO{}).
+			Where("id = ?", strings.TrimSpace(userID)).
+			Updates(map[string]any{
+				"failed_attempts": gorm.Expr(
+					"CASE WHEN locked_until IS NOT NULL AND locked_until <= ? THEN 1 ELSE failed_attempts + 1 END", now),
+				"locked_until": gorm.Expr(
+					"CASE WHEN locked_until IS NOT NULL AND locked_until > ? THEN locked_until ELSE NULL END", now),
+				"updated_at": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		// 影响 0 行只可能是用户不存在（同值更新在本语句里不会出现）：
+		// 认证流程拿到这个信号后按"账号不可用"处理，不能当成一次成功的失败计数
+		if res.RowsAffected == 0 {
+			return userErr.ErrNotFound
+		}
+
+		lockRes := tx.Model(&UserPO{}).
+			Where("id = ? AND locked_until IS NULL AND failed_attempts >= ?", strings.TrimSpace(userID), maxAttempts).
+			// 用 UpdateColumn 而不是 Update：上一步刚写过 updated_at，锁定不该再刷一次时间戳
+			UpdateColumn("locked_until", lockUntil)
+		if lockRes.Error != nil {
+			return lockRes.Error
+		}
+		justLockedOut = lockRes.RowsAffected > 0
+
+		var po UserPO
+		if err := tx.Select("failed_attempts", "locked_until").
+			First(&po, "id = ?", strings.TrimSpace(userID)).Error; err != nil {
+			return err
+		}
+		failedAttempts = po.FailedAttempts
+
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+
+	return failedAttempts, justLockedOut, nil
+}
+
+// RecordLoginSuccess 只重置认证有权改写的四列。
+//
+// 不用整行 Save：登录成功时聚合是登录前读的，一次 Save 会把这期间管理员
+// 刚改的 role / locked 一起回滚（权限复活）。locked_until 写 NULL 只解除
+// "失败次数自动锁定"，管理员的强制锁定由 locked 列表达，不会被这次写入解开。
+func (r *userRepository) RecordLoginSuccess(ctx context.Context, userID string, lastLoginAt time.Time) error {
+	return r.db.WithContext(ctx).Model(&UserPO{}).
+		Where("id = ?", strings.TrimSpace(userID)).
+		Updates(map[string]any{
+			"failed_attempts": 0,
+			"locked_until":    nil,
+			"last_login_at":   lastLoginAt,
+			"updated_at":      utils.Now(),
+		}).Error
+}
+
+// UpdateEmail 按列写回邮箱换绑。
+//
+// email_verified 一并置假是领域规则（User.UpdateEmail：换绑后原验证结果作废），
+// 仓储必须与聚合同写这两列，否则只走仓储的路径会留下"新邮箱却已验证"的脏状态。
+func (r *userRepository) UpdateEmail(ctx context.Context, userID, email string) error {
+	return r.db.WithContext(ctx).Model(&UserPO{}).
+		Where("id = ?", strings.TrimSpace(userID)).
+		Updates(map[string]any{
+			"email":          email,
+			"email_verified": false,
+			"updated_at":     utils.Now(),
+		}).Error
+}
+
+// SetUserRoleGuarded 在单事务内完成"最后一个管理员"守卫与角色写入，
+// 并回传事务内读到的真实前值 previous（previous == role 即幂等短路，未写入）。
+//
+// 临界区用 pg_advisory_xact_lock(hashtext('guard:last_admin')) 串行化，理由是
+// 另一种直觉做法（SELECT admin 行 FOR UPDATE）锁错了对象：需要互斥的是
+// "当前 role=admin 的行集合"这个整体判断，而两个被并发降级的管理员是不同行，
+// 各锁各自那一行互不阻塞，计数依然双双通过；若改成锁定全部 admin 行，
+// 又会把与该守卫无关的用户写入一起挡住。advisory xact lock 只串这条路径，
+// 且随事务提交/回滚自动释放，不需要进程内维护解锁。
+//
+// 与 CountByRole + UpdateRole 两步写的区别正是它存在的全部理由：数完再改之间存在
+// 并发窗口，两个仅存管理员被同时降级会让系统跌入"再无管理员"的不可逆状态。
+//
+// 回传前值把"是否真的改了"的判定也收进锁内：上层的幂等短路与审计 From 若
+// 依赖调用方手里的聚合快照，竞态下会自环失真（接口注释有完整动机）。
+func (r *userRepository) SetUserRoleGuarded(ctx context.Context, userID string, role user.Role) (user.Role, error) {
+	if !role.Valid() {
+		return "", user.InvalidRoleError()
+	}
+
+	id := strings.TrimSpace(userID)
+
+	// previous 在闭包内赋值、闭包外返回：gorm.Transaction 会把闭包的哨兵错误
+	// 原样透传，失败路径上它保持零值，调用方应以 err 优先。
+	var previous user.Role
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", lastAdminGuardKey).Error; err != nil {
+			return err
+		}
+
+		var target UserPO
+		if err := tx.Select("id", "role").First(&target, "id = ?", id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return userErr.ErrNotFound
+			}
+			return err
+		}
+
+		current := user.Role(target.Role)
+		if current == "" {
+			current = user.DefaultRole()
+		}
+		previous = current
+		// 目标角色与当前一致：无需守卫，也不该产生一次空写；
+		// 这个判定用的是锁内读到的值，不会像上层快照那样过期。
+		if current == role {
+			return nil
+		}
+
+		// 只有"从 admin 降到非 admin"才消耗管理员名额，提权方向不设限
+		if current == user.RoleAdmin && role != user.RoleAdmin {
+			var remaining int64
+			if err := tx.Model(&UserPO{}).
+				Where("role = ? AND id <> ?", user.RoleAdmin.String(), id).
+				Count(&remaining).Error; err != nil {
+				return err
+			}
+			if remaining == 0 {
+				// 返回领域哨兵，由接入层翻译为 409（与既有 handlers 映射一致）
+				return user.ErrLastAdmin
+			}
+		}
+
+		return tx.Model(&UserPO{}).
+			Where("id = ?", id).
+			Updates(map[string]any{
+				"role":       role.String(),
+				"updated_at": utils.Now(),
+			}).Error
+	})
+	if err != nil {
+		return "", err
+	}
+	return previous, nil
 }

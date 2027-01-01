@@ -16,6 +16,11 @@ const (
 	// MaxPageSize 单次查询允许的最大条数；超限直接报错而非静默截断，
 	// 因为截断会让调用方把"少返回"误判为"总量就这么多"
 	MaxPageSize = 100
+	// MaxOffset 允许的最大偏移量。按"每页 100 × 100 页"的直觉上限取 10000：
+	// 超限基本只能是深分页遍历或恶意构造。成本来源是分页查询里的
+	// COUNT(*) OVER () —— 它会对整个结果集聚合，OFFSET 越大、被反复扫描的行越多，
+	// page=1000000 这类请求的代价随表增长而线性放大，必须在入口拦下。
+	MaxOffset = 10000
 	// MaxFilters 一次查询允许的动作过滤值上限，防止 IN 列表被用作放大攻击
 	MaxFilters = 20
 )
@@ -24,6 +29,10 @@ const (
 var (
 	// ErrPageLimitExceeded 请求条数超过上限
 	ErrPageLimitExceeded = errors.New("page limit exceeds maximum")
+	// ErrPageOffsetExceeded 请求偏移超过深分页上限
+	ErrPageOffsetExceeded = errors.New("page offset exceeds maximum")
+	// ErrPageOffsetNegative 请求偏移为负数
+	ErrPageOffsetNegative = errors.New("page offset is negative")
 	// ErrTimeRangeInverted 时间区间的起点晚于终点
 	ErrTimeRangeInverted = errors.New("time range start is after end")
 	// ErrTooManyFilters 过滤值数量超过上限
@@ -36,8 +45,11 @@ type Page struct {
 	Offset int
 }
 
-// Normalize 补齐分页零值并校验上限：
-// Limit<=0 取默认页大小，Offset<0 归零，Limit>MaxPageSize 视为非法请求。
+// Normalize 补齐分页零值并校验合法性：
+// Limit<=0 取默认页大小；Limit>MaxPageSize、Offset 为负或超过 MaxOffset
+// 都视为非法请求。负 Offset 不静默归零：它与越界同属客户端构造的非法输入，
+// clamp 会把参数错误伪装成一次合法的首页查询，与越界报错的口径自相矛盾；
+// 真正的"未提供"落在零值上，本就命中 Offset=0 的合法路径。
 func (p Page) Normalize() (Page, error) {
 	out := Page{Limit: p.Limit, Offset: p.Offset}
 
@@ -48,7 +60,10 @@ func (p Page) Normalize() (Page, error) {
 		return Page{}, ErrPageLimitExceeded
 	}
 	if out.Offset < 0 {
-		out.Offset = 0
+		return Page{}, ErrPageOffsetNegative
+	}
+	if out.Offset > MaxOffset {
+		return Page{}, ErrPageOffsetExceeded
 	}
 
 	return out, nil

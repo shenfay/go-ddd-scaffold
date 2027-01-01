@@ -21,10 +21,17 @@ func TestPageNormalizeDefaultsAndCeiling(t *testing.T) {
 		wantErr error
 	}{
 		{"零值取默认", Page{}, Page{Limit: DefaultPageSize}, nil},
-		{"负数取默认", Page{Limit: -5, Offset: -1}, Page{Limit: DefaultPageSize}, nil},
+		{"负页大小取默认", Page{Limit: -5}, Page{Limit: DefaultPageSize}, nil},
 		{"上限内原样保留", Page{Limit: MaxPageSize, Offset: 40}, Page{Limit: MaxPageSize, Offset: 40}, nil},
 		{"超限报错", Page{Limit: MaxPageSize + 1}, Page{}, ErrPageLimitExceeded},
-		{"负偏移归零", Page{Limit: 10, Offset: -100}, Page{Limit: 10}, nil},
+		// 负偏移不再静默归零：它与越界同属非法输入，clamp 会把参数错误
+		// 伪装成合法的首页查询，与整个分页契约"拒绝而非兜底"的口径矛盾
+		{"负偏移报错", Page{Limit: 10, Offset: -100}, Page{}, ErrPageOffsetNegative},
+		{"负偏移不留隐式通过", Page{Limit: -5, Offset: -1}, Page{}, ErrPageOffsetNegative},
+		// 深分页上界：恰好等于上限合法（无“多一页就拒绝”的差一错位），
+		// 越过一格即拒绝，拦住 page=1000000 这类成本随表放大的构造
+		{"偏移恰好到上界", Page{Limit: 20, Offset: MaxOffset}, Page{Limit: 20, Offset: MaxOffset}, nil},
+		{"偏移越界报错", Page{Limit: 20, Offset: MaxOffset + 1}, Page{}, ErrPageOffsetExceeded},
 	}
 
 	for _, tc := range cases {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -102,6 +103,65 @@ func (r *stubUserRepo) CountByRole(_ context.Context, role user.Role) (int64, er
 		return r.adminCount, nil
 	}
 	return 0, nil
+}
+
+// RecordLoginFailure 认证热路径不在本包测试范围内，保留真实语义（找不到即 ErrNotFound），
+// 以免将来有测试误用假成功（与 app/user 的 fakeRepo 同一口径）
+func (r *stubUserRepo) RecordLoginFailure(
+	_ context.Context, userID string, maxAttempts int, lockoutDuration time.Duration,
+) (int, bool, error) {
+	u, ok := r.users[userID]
+	if !ok {
+		return 0, false, userErr.ErrNotFound
+	}
+	wasLocked := u.LockedUntil != nil && time.Now().Before(*u.LockedUntil)
+	u.IncrementFailedAttempts(maxAttempts, lockoutDuration)
+	return u.FailedAttempts, !wasLocked && u.LockedUntil != nil, nil
+}
+
+// RecordLoginSuccess 只动认证列，与真实现同形
+func (r *stubUserRepo) RecordLoginSuccess(_ context.Context, userID string, lastLoginAt time.Time) error {
+	u, ok := r.users[userID]
+	if !ok {
+		return userErr.ErrNotFound
+	}
+	u.FailedAttempts = 0
+	u.LockedUntil = nil
+	u.LastLoginAt = &lastLoginAt
+	return nil
+}
+
+// UpdateEmail 只写邮箱列并重置验证状态，与领域规则（换绑后原验证作废）同形
+func (r *stubUserRepo) UpdateEmail(_ context.Context, userID, email string) error {
+	u, ok := r.users[userID]
+	if !ok {
+		return userErr.ErrNotFound
+	}
+	u.Email = email
+	u.EmailVerified = false
+	return nil
+}
+
+// SetUserRoleGuarded 复现真实现的临界区：守卫、写入与前值回传同属一次调用。
+//
+// 降级守卫用 adminCount 而不是扫内存集合：既有用例正是拿它驱动
+// "最后一个管理员"场景（roleUpdates 断言与它同表）。被拒时不计数不落库，
+// 与调用方"被拒的降级不得落库"的断言一致。
+func (r *stubUserRepo) SetUserRoleGuarded(_ context.Context, userID string, role user.Role) (user.Role, error) {
+	u, ok := r.users[userID]
+	if !ok {
+		return "", userErr.ErrNotFound
+	}
+	if u.Role == role {
+		return u.Role, nil
+	}
+	if u.Role.IsAdmin() && !role.IsAdmin() && r.adminCount <= 1 {
+		return "", user.ErrLastAdmin
+	}
+	previous := u.Role
+	r.roleUpdates++
+	u.Role = role
+	return previous, nil
 }
 
 // adminUser 构造一个带指定角色的用户实体，绕过口令哈希
@@ -315,4 +375,18 @@ func TestAdminCreateUserIgnoresInjectedRole(t *testing.T) {
 	created, err := repo.FindByEmail(context.Background(), "escalate@example.com")
 	require.NoError(t, err)
 	assert.Equal(t, user.RoleUser, created.Role, "角色注入不得生效")
+}
+
+// TestAdminCreateUserWithoutIdentityReturns500 上下文取不到已认证身份时，
+// 应用层返回 ErrMissingActor，handler 必须翻成 500 而非 400：路由排在鉴权
+// 之后，能空到这里只可能是装配漏了 req.ActorID 的注入（与 SetUserRole 同口径）。
+func TestAdminCreateUserWithoutIdentityReturns500(t *testing.T) {
+	repo := newStubUserRepo()
+	h := NewAdminUserHandler(appuser.NewService(repo, nil))
+
+	rec := serveAdmin(t, h, http.MethodPost, "/api/v1/admin/users",
+		`{"email":"orphan@example.com","password":"Password123!"}`, "")
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Zero(t, len(repo.users), "身份缺失时不应落库任何账号")
 }

@@ -4,11 +4,15 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hibiken/asynq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/handlers"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
+	"github.com/shenfay/go-ddd-scaffold/pkg/health"
 )
 
 // RateLimits 分用途限流器集合。
@@ -40,6 +44,25 @@ func (r *RateLimits) RegisterGuard() gin.HandlerFunc {
 	return r.bucket(r.Register)
 }
 
+// HealthDeps 探活端点的可选依赖，全部允许为 nil。
+//
+// 之所以做成可选：NewRouter 的既有调用方不应被强制改装配；nil 时
+// /health/ready 退化为仅存活检查（进程能响应即 ready），而非假的组件全绿。
+// 装配方（cmd/api）把已有的 db/redis 句柄传进来即为完整判定。
+type HealthDeps struct {
+	// DB 就绪检查的数据库句柄；nil 时跳过该项
+	DB *gorm.DB
+	// Redis 就绪检查的缓存句柄；nil 时跳过该项
+	Redis *redis.Client
+	// Inspector 队列巡检器；nil 时跳过队列检查
+	Inspector *asynq.Inspector
+	// QueueName 队列检查使用的物理队列名，必须由装配方经
+	// messaging.PhysicalQueue(namespace, "default") 计算后传入：
+	// pkg/health 不得反向依赖 internal，自己不拼前缀；裸写逻辑名
+	// 探的是一套部署根本没在用的键，积压告警永远静默。
+	QueueName string
+}
+
 // RouterDeps 路由装配依赖
 type RouterDeps struct {
 	AuthHandler  *handlers.AuthHandler
@@ -47,6 +70,8 @@ type RouterDeps struct {
 	UserHandler  *handlers.AdminUserHandler
 	TokenService authentication.TokenService
 	RateLimits   *RateLimits
+	// Health 探活端点的依赖；nil 时 /health/ready 退化为仅存活检查
+	Health *HealthDeps
 	// Roles 提供"当前登录者是不是管理员"的实时判定，由 app/user.Service 实现。
 	// 留空时 admin 路由会直接 500（见 RequireAdmin），而不是退化成无鉴权接口。
 	Roles middleware.RoleProvider
@@ -65,6 +90,7 @@ type Router struct {
 	rateLimits   *RateLimits
 	roles        middleware.RoleProvider
 	denials      middleware.AccessDeniedRecorder
+	healthDeps   *HealthDeps
 }
 
 // NewRouter 创建路由器
@@ -78,6 +104,7 @@ func NewRouter(engine *gin.Engine, deps RouterDeps) *Router {
 		rateLimits:   deps.RateLimits,
 		roles:        deps.Roles,
 		denials:      deps.Denials,
+		healthDeps:   deps.Health,
 	}
 }
 
@@ -85,12 +112,14 @@ func NewRouter(engine *gin.Engine, deps RouterDeps) *Router {
 //
 // 全局中间件（含 TraceID、错误处理）由 Middlewares 统一注册，此处只声明路由。
 func (r *Router) Setup() {
-	r.requireAdminDeps()
+	r.requiredDeps()
 
-	// 健康检查
+	// 健康检查：保留旧的轻量存活入口，编排器与既有脚本都在探它；
+	// 完整的 liveness/readiness 探针见下方 setupHealthProbes
 	r.engine.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "healthy"})
 	})
+	r.setupHealthProbes()
 
 	// Prometheus 指标端点
 	r.engine.GET("/metrics", gin.WrapH(promhttp.Handler()))
@@ -108,16 +137,26 @@ func (r *Router) Setup() {
 	middleware.RegisterSwagger(r.engine, middleware.DefaultSwaggerConfig())
 }
 
-// requireAdminDeps 在装配阶段把管理端依赖缺失抖出来。
+// requiredDeps 在装配阶段把各路由组的依赖缺失抖出来。
 //
-// /admin 路由是无条件注册的，而方法值绑定 nil 接收者不会在注册时报错——
-// 装配缺陷会拖成每个管理端请求一次 500（或 panic 被 gin recover 吞掉），
-// 表面看像 RBAC 鉴权能力坏了，实际是启动时就没把依赖传齐。
+// 所有业务路由组都是无条件注册的，而方法值绑定 nil 接收者不会在注册时报错——
+// 装配缺陷会拖成每个请求一次 500（或 handler 内 nil 解引用 panic 被 recover 吞掉），
+// 表面看像对应能力坏了，实际是启动时就没把依赖传齐。早先只守 Admin 一组，
+// AuthHandler/AuditHandler/TokenService 缺失同样是静默降级，守卫面就此扩齐。
 // 启动期 panic 才是对的信号：服务宁可不起，也不要带着一堆坏路由上线。
-func (r *Router) requireAdminDeps() {
+func (r *Router) requiredDeps() {
 	var missing []string
+	if r.authHandler == nil {
+		missing = append(missing, "RouterDeps.AuthHandler")
+	}
+	if r.auditHandler == nil {
+		missing = append(missing, "RouterDeps.AuditHandler")
+	}
 	if r.userHandler == nil {
 		missing = append(missing, "RouterDeps.UserHandler")
+	}
+	if r.tokenService == nil {
+		missing = append(missing, "RouterDeps.TokenService")
 	}
 	if r.roles == nil {
 		missing = append(missing, "RouterDeps.Roles")
@@ -126,8 +165,30 @@ func (r *Router) requireAdminDeps() {
 		return
 	}
 
-	panic("admin routes require " + strings.Join(missing, " and ") +
+	panic("api routes require " + strings.Join(missing, " and ") +
 		"; wire them in NewRouter (see cmd/api/main.go)")
+}
+
+// setupHealthProbes 接线 liveness/readiness 探活端点。
+//
+// health-check.sh 一直在探 /health/live 与 /health/ready，而这两个路径
+// 此前并不存在（404 让脚本恒失败，文档承诺的探针落空）。实现复用
+// pkg/health，依赖由 HealthDeps 可选注入：未装配（nil）时 readiness
+// 退化为仅存活检查——进程能响应即 ready，不做假的组件全绿；
+// 装配方（cmd/api）接入 db/redis 句柄后即为 DB+Redis+队列的完整判定。
+func (r *Router) setupHealthProbes() {
+	var deps HealthDeps
+	if r.healthDeps != nil {
+		deps = *r.healthDeps
+	}
+
+	h := health.NewHandlerWithAsynq(deps.DB, deps.Redis, deps.Inspector, "", "")
+	if deps.QueueName != "" {
+		h = h.WithQueueName(deps.QueueName)
+	}
+
+	r.engine.GET("/health/live", h.HandleLive)
+	r.engine.GET("/health/ready", h.HandleReady)
 }
 
 // jwtAuth 构造访问令牌校验中间件。

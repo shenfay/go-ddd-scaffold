@@ -5,6 +5,37 @@ import (
 	"time"
 )
 
+// AuthMetrics 认证链路的指标上报端口，由 pkg/metrics 的具体实现满足。
+//
+// 应用层只声明自己真正调用的几个方法，而不是 import 具体的 *metrics.Metrics：
+// 一是守住分层红线（app 不耦合 Prometheus 客户端类型），二是让“锁定/会话丢失
+// 是否真的上报”这类埋点行为可以用替身在单测里钉死——直接依赖具体实现时，
+// 计数器进了全局 registry，测试断言不到调用本身。
+// 方法集以 service.go 的实际调用为准，新增指标先加方法再改调用点。
+type AuthMetrics interface {
+	// IncUserRegistration 记录一次用户注册
+	IncUserRegistration()
+	// IncAuthSuccess 记录一次认证成功，authType 为凭证类型（如 password）
+	IncAuthSuccess(authType string)
+	// IncAuthFailure 记录一次认证失败，reason 为可枚举的失败因由
+	IncAuthFailure(authType, reason string)
+	// IncAuthSessionLost 记录一次“旧凭证已消费、新令牌签发失败”导致的登出，
+	// op 取失败所在链路名（如 refresh）
+	IncAuthSessionLost(op string)
+}
+
+// noopAuthMetrics 显式关闭指标的空实现。
+//
+// 传 nil 时由 NewService 回落到它，而不是让调用点各自判空：靠 nil 协议会把
+// “未启用指标”这个意图散落成六处 if，漏一处就在某个入口 panic；一个空实现
+// 把“关闭”收敛成一处，调用方无条件方法调用即可。
+type noopAuthMetrics struct{}
+
+func (noopAuthMetrics) IncUserRegistration()          {}
+func (noopAuthMetrics) IncAuthSuccess(string)         {}
+func (noopAuthMetrics) IncAuthFailure(string, string) {}
+func (noopAuthMetrics) IncAuthSessionLost(string)     {}
+
 // DeviceSession 一次登录所建立的设备会话。
 //
 // SessionID 是会话的对外标识，可安全出现在设备列表与管理接口里；
@@ -17,14 +48,6 @@ type DeviceSession struct {
 	UserAgent  string    `json:"user_agent"`
 	DeviceType string    `json:"device_type"`
 	CreatedAt  time.Time `json:"created_at"`
-}
-
-// Age 返回会话已存在时长，供"淘汰最旧会话"策略与展示排序使用。
-func (s DeviceSession) Age(now time.Time) time.Duration {
-	if s.CreatedAt.IsZero() {
-		return 0
-	}
-	return now.Sub(s.CreatedAt)
 }
 
 // AccessToken 访问令牌校验后得到的身份声明。

@@ -68,8 +68,16 @@ func NewUser(email, password string) (*User, error) {
 // "默认最小权限" 这条规则只有一个定义处，不会在 infra 与测试里各写一份字面量。
 func DefaultRole() Role { return RoleUser }
 
-// VerifyPassword 验证密码是否匹配
+// VerifyPassword 验证密码是否匹配。
+//
+// 空哈希直接返回 false：bcrypt.CompareHashAndPassword 对空 hash 会报
+// hash 格式错误，因此结果本来也是 false，但这里显式拦一道，
+// 免得将来换了校验实现后"无口令的行"被当成匹配成功（绕过认证）。
 func (u *User) VerifyPassword(password string) bool {
+	if u.Password == "" {
+		return false
+	}
+
 	err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(password))
 	return err == nil
 }
@@ -98,15 +106,31 @@ func (u *User) LockExpiresAt() *time.Time {
 //
 // 非法阈值（maxAttempts<=0）回退到领域默认值：否则 "FailedAttempts >= 0" 恒成立，
 // 一次笔误就会让账户在首次失败时即被锁定（拒绝服务）。
+//
+// 两条与仓储侧必须同语义的规则（另一处是 UserRepository.RecordLoginFailure 的 SQL CASE，
+// 改动必须同步，否则内存判定与落库判定会各说各话）：
+//   - 上一轮临时锁定已到期：视为新一轮，先清零计数并解除锁定再计入本次失败。
+//     不自愈的后果是 FailedAttempts 永远停在阈值上，期满后再输错一次就又被锁完整周期，
+//     "期满自动放行"形同虚设；
+//   - 仍处于有效锁定期：只累计数、不延长 locked_until，避免持续爆破把锁定推成事实上的永久拒绝服务。
 func (u *User) IncrementFailedAttempts(maxAttempts int, lockoutDuration time.Duration) {
 	if maxAttempts <= 0 {
 		maxAttempts = DefaultMaxFailedAttempts
 	}
 
-	u.FailedAttempts++
-	u.UpdatedAt = utils.Now()
+	now := utils.Now()
+	if u.LockedUntil != nil && !now.Before(*u.LockedUntil) {
+		// 锁定已到期（含刚好到点）：上一轮作废，从本次重新起算
+		u.LockedUntil = nil
+		u.FailedAttempts = 0
+	}
 
-	if u.FailedAttempts >= maxAttempts {
+	u.FailedAttempts++
+	u.UpdatedAt = now
+
+	// LockedUntil 为空即当前不在有效锁定期（过期的那一种已在上面被清空），
+	// 只有这种情况才有权上锁；已达阈值但仍在锁定期内时保持原到期时间不变
+	if u.FailedAttempts >= maxAttempts && u.LockedUntil == nil {
 		if lockoutDuration <= 0 {
 			lockoutDuration = DefaultLockoutDuration
 		}

@@ -30,8 +30,8 @@ func NewAuthHandler(service *authentication.Service) *AuthHandler {
 
 // RegisterRequest 用户注册请求
 type RegisterRequest struct {
-	Email    string `json:"email" binding:"required,email,max=255"`   // 用户邮箱
-	Password string `json:"password" binding:"required,min=8,max=72"` // 用户密码（8-72字符）
+	Email    string `json:"email" binding:"required,email,max=255"` // 用户邮箱
+	Password string `json:"password" binding:"required"`            // 用户密码（长度与强度规则由领域层 ValidatePassword 单一判定）
 }
 
 // LoginRequest 用户登录请求
@@ -58,6 +58,8 @@ type RefreshTokenRequest struct {
 // @Success 201 {object} middleware.SuccessResponse{data=authentication.AuthResponse} "注册成功"
 // @Failure 400 {object} middleware.ErrorResponse "请求参数错误"
 // @Failure 409 {object} middleware.ErrorResponse "邮箱已存在"
+// @Failure 413 {object} middleware.ErrorResponse "请求体超限"
+// @Failure 429 {object} middleware.ErrorResponse "请求过于频繁"
 // @Failure 500 {object} middleware.ErrorResponse "服务器内部错误"
 // @Router /auth/register [post]
 func (h *AuthHandler) Register(c *gin.Context) {
@@ -68,11 +70,13 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	cmd := authentication.RegisterCommand{
-		Email:      req.Email,
-		Password:   req.Password,
-		IP:         c.ClientIP(),
-		UserAgent:  c.Request.UserAgent(),
-		DeviceType: detectDeviceType(c.Request.UserAgent()),
+		Email:     req.Email,
+		Password:  req.Password,
+		IP:        c.ClientIP(),
+		UserAgent: c.Request.UserAgent(),
+		// 设备判定统一走 utils.ParseUserAgent：handlers 侧另写一份 detectDeviceType
+		// 会让同一请求在会话表 device_type 与活动日志 metadata.device 出现两种口径
+		DeviceType: utils.ParseUserAgent(c.Request.UserAgent()).Device,
 	}
 
 	resp, err := h.service.Register(c.Request.Context(), cmd)
@@ -97,7 +101,9 @@ func (h *AuthHandler) Register(c *gin.Context) {
 // @Success 200 {object} middleware.SuccessResponse{data=authentication.AuthResponse} "登录成功"
 // @Failure 400 {object} middleware.ErrorResponse "请求参数错误"
 // @Failure 401 {object} middleware.ErrorResponse "账号或密码错误"
+// @Failure 413 {object} middleware.ErrorResponse "请求体超限"
 // @Failure 423 {object} middleware.ErrorResponse "账户已锁定"
+// @Failure 429 {object} middleware.ErrorResponse "请求过于频繁"
 // @Failure 500 {object} middleware.ErrorResponse "服务器内部错误"
 // @Router /auth/login [post]
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -108,11 +114,12 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	cmd := authentication.LoginCommand{
-		Email:      req.Email,
-		Password:   req.Password,
-		IP:         c.ClientIP(),
-		UserAgent:  c.Request.UserAgent(),
-		DeviceType: detectDeviceType(c.Request.UserAgent()),
+		Email:     req.Email,
+		Password:  req.Password,
+		IP:        c.ClientIP(),
+		UserAgent: c.Request.UserAgent(),
+		// 设备判定与注册同一来源（utils.ParseUserAgent），不再本地再写一套
+		DeviceType: utils.ParseUserAgent(c.Request.UserAgent()).Device,
 	}
 
 	resp, err := h.service.Login(c.Request.Context(), cmd)
@@ -133,14 +140,13 @@ func (h *AuthHandler) Login(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Security BearerAuth
-// @Success 200 {object} middleware.SuccessResponse "退出成功"
+// @Success 200 {object} middleware.SuccessResponse{data=MessageResponse} "退出成功"
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Router /auth/logout [post]
 func (h *AuthHandler) Logout(c *gin.Context) {
-	userID := middleware.CurrentUserID(c)
-	if userID == "" {
+	userID, ok := middleware.RequireIdentity(c)
+	if !ok {
 		// 路由一旦漏挂认证中间件，不能默默“登出”一个空用户
-		response.Error(c, errUnauthorized())
 		return
 	}
 
@@ -154,7 +160,7 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{"message": "Logged out successfully"})
+	response.Success(c, MessageResponse{Message: "Logged out successfully"})
 }
 
 // RefreshToken 刷新 Access Token
@@ -163,9 +169,11 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param request body RefreshTokenRequest true "Refresh token"
-// @Success 200 {object} authentication.AuthResponse
-// @Failure 400 {object} middleware.ErrorResponse
+// @Success 200 {object} middleware.SuccessResponse{data=authentication.AuthResponse} "刷新成功"
+// @Failure 400 {object} middleware.ErrorResponse "请求体缺失或非法 JSON"
 // @Failure 401 {object} middleware.ErrorResponse "Invalid or expired token"
+// @Failure 413 {object} middleware.ErrorResponse "请求体超限"
+// @Failure 429 {object} middleware.ErrorResponse "请求过于频繁"
 // @Router /auth/refresh [post]
 func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	var req RefreshTokenRequest
@@ -197,7 +205,7 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "User ID"
-// @Success 200 {object} authentication.UserResponse
+// @Success 200 {object} middleware.SuccessResponse{data=authentication.UserResponse} "用户详情"
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Failure 403 {object} middleware.ErrorResponse "Forbidden"
 // @Failure 404 {object} middleware.ErrorResponse "User not found"
@@ -231,13 +239,12 @@ func (h *AuthHandler) GetUserByID(c *gin.Context) {
 // @Tags Authentication
 // @Produce json
 // @Security BearerAuth
-// @Success 200 {object} authentication.UserResponse
+// @Success 200 {object} middleware.SuccessResponse{data=authentication.UserResponse} "当前用户信息"
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Router /auth/me [get]
 func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
-	userID := middleware.CurrentUserID(c)
-	if userID == "" {
-		response.Error(c, errUnauthorized())
+	userID, ok := middleware.RequireIdentity(c)
+	if !ok {
 		return
 	}
 
@@ -248,15 +255,6 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 	}
 
 	response.Success(c, authentication.ToUserResponse(u))
-}
-
-// errUnauthorized 统一的“未登录”错误，多个设备管理端点复用
-func errUnauthorized() error {
-	return appErrors.NewAppError(
-		appErrors.ErrCodeSystemUnauthorized,
-		"Authentication required",
-		http.StatusUnauthorized,
-	)
 }
 
 // maskIP 脱敏 IP 地址
@@ -287,18 +285,25 @@ type DevicesResponse struct {
 	Devices []DeviceResponse `json:"devices"`
 }
 
+// MessageResponse 只有“一句话”结果的操作型响应。
+//
+// 踢下线、全端退出这类端点没有实体可回，早前直接面 gin.H 把
+// map[string]interface{} 泄进了 swagger 契约；具名后文档与实现同一来源。
+type MessageResponse struct {
+	Message string `json:"message"`
+}
+
 // GetUserDevices 获取当前用户的所有登录设备
 // @Summary List active devices
 // @Tags Authentication
 // @Produce json
 // @Security BearerAuth
-// @Success 200 {object} DevicesResponse
+// @Success 200 {object} middleware.SuccessResponse{data=DevicesResponse} "设备列表"
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Router /auth/devices [get]
 func (h *AuthHandler) GetUserDevices(c *gin.Context) {
-	userID := middleware.CurrentUserID(c)
-	if userID == "" {
-		response.Error(c, errUnauthorized())
+	userID, ok := middleware.RequireIdentity(c)
+	if !ok {
 		return
 	}
 
@@ -333,17 +338,16 @@ func (h *AuthHandler) GetUserDevices(c *gin.Context) {
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "Session ID returned by GET /auth/devices"
-// @Success 200 {object} map[string]interface{}
+// @Success 200 {object} middleware.SuccessResponse{data=MessageResponse} "踢下线成功"
 // @Failure 400 {object} middleware.ErrorResponse
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Failure 404 {object} middleware.ErrorResponse "Device not found"
 // @Router /auth/devices/{id} [delete]
 func (h *AuthHandler) RevokeDevice(c *gin.Context) {
-	userID := middleware.CurrentUserID(c)
 	sessionID := c.Param("id")
 
-	if userID == "" {
-		response.Error(c, errUnauthorized())
+	userID, ok := middleware.RequireIdentity(c)
+	if !ok {
 		return
 	}
 
@@ -362,7 +366,7 @@ func (h *AuthHandler) RevokeDevice(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{"message": "Device revoked successfully"})
+	response.Success(c, MessageResponse{Message: "Device revoked successfully"})
 }
 
 // LogoutAllDevices 退出所有设备
@@ -372,13 +376,12 @@ func (h *AuthHandler) RevokeDevice(c *gin.Context) {
 // @Tags Authentication
 // @Produce json
 // @Security BearerAuth
-// @Success 200 {object} map[string]interface{}
+// @Success 200 {object} middleware.SuccessResponse{data=MessageResponse} "全端退出成功"
 // @Failure 401 {object} middleware.ErrorResponse "Unauthorized"
 // @Router /auth/logout-all [post]
 func (h *AuthHandler) LogoutAllDevices(c *gin.Context) {
-	userID := middleware.CurrentUserID(c)
-	if userID == "" {
-		response.Error(c, errUnauthorized())
+	userID, ok := middleware.RequireIdentity(c)
+	if !ok {
 		return
 	}
 
@@ -387,37 +390,5 @@ func (h *AuthHandler) LogoutAllDevices(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{"message": "Logged out from all devices successfully"})
-}
-
-// deviceMobileMarkers / deviceTabletMarkers 设备识别关键字
-var (
-	deviceMobileMarkers = []string{"Mobile", "Android", "iPhone", "iPad"}
-	deviceTabletMarkers = []string{"iPad", "Tablet"}
-)
-
-// detectDeviceType 根据 User-Agent 检测设备类型
-func detectDeviceType(userAgent string) string {
-	if userAgent == "" {
-		return "unknown"
-	}
-
-	if containsAny(userAgent, deviceMobileMarkers) {
-		if containsAny(userAgent, deviceTabletMarkers) {
-			return "tablet"
-		}
-		return "mobile"
-	}
-
-	return "desktop"
-}
-
-// containsAny 检查字符串是否包含任意一个子串
-func containsAny(s string, substrs []string) bool {
-	for _, substr := range substrs {
-		if strings.Contains(s, substr) {
-			return true
-		}
-	}
-	return false
+	response.Success(c, MessageResponse{Message: "Logged out from all devices successfully"})
 }

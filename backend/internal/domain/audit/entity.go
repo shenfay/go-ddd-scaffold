@@ -3,6 +3,7 @@ package audit
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
@@ -99,15 +100,28 @@ func newLog(userID, email, action string, status Status) *AuditLog {
 	}
 }
 
+// MaxUserAgentLength user_agent 列的字节上限，与迁移 005 的 audit_logs.user_agent
+// varchar(500) 对齐（PG 的 varchar(n) 按字符计，但 UTF-8 下字节数不高于字符数时
+// 取前 n 个字节必然不超 n 个字符，因此按字节截断是保守且足够的）。
+//
+// 必须在领域侧截断而不是依赖写入报错：UA 完全由客户端控制，一发超长 UA 会让
+// INSERT 报 22001（value too long），worker 的 fanOut 遇错短路，于是这一次请求的
+// 审计记录与活动记录同时丢失——攻击者只要故意发长 UA 就能挑选“不被记录”的请求。
+const MaxUserAgentLength = 500
+
 // FromRequest 记录请求来源，并顺带解析出设备/浏览器/操作系统。
 //
 // User-Agent 解析放在领域侧而非各写入点，是为了让每条带请求上下文的审计记录
 // 拥有完全一致的解析结果，省下逐处重复的 ParseUserAgent 调用。
 // 没有 UA 时相关列保持为空：宁缺毋滥，写进一套解析失败的 Unknown
 // 会让下游把"没采集到"误读成"采到了但认不出来"。
+//
+// 落库的 UA 按 MaxUserAgentLength 截断，但解析仍用截断前的原始串：
+// 识别特征常堆在 UA 尾部（如 "like Gecko"、机型号），先截再解析会把
+// 能认出来的设备误判成 Unknown，而审计真正需要的是“认得准”而非“存得全”。
 func (l *AuditLog) FromRequest(ip, userAgent string) *AuditLog {
 	l.IP = strings.TrimSpace(ip)
-	l.UserAgent = userAgent
+	l.UserAgent = truncateBytes(userAgent, MaxUserAgentLength)
 
 	if userAgent == "" {
 		return l
@@ -119,6 +133,24 @@ func (l *AuditLog) FromRequest(ip, userAgent string) *AuditLog {
 	l.OS = ua.OS
 
 	return l
+}
+
+// truncateBytes 按字节上限截断，并回退到完整的 rune 边界。
+//
+// 直接 s[:max] 可能切在多字节字符中间，留下一个非法 UTF-8 尾字节；
+// PG 的 text/varchar 写入对非法字节序列直接报错（22021），等于把
+// “超长”这个可控输入换成另一个写入失败，因此必须退回字符边界。
+func truncateBytes(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+
+	return s[:cut]
 }
 
 // WithMetadata 追加一项上下文，链式返回自身；空 key 的处理规则集中在 Metadata.SafeSet。

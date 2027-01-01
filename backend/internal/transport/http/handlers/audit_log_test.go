@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,7 +16,9 @@ import (
 	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/audit"
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
+	appErrors "github.com/shenfay/go-ddd-scaffold/pkg/errors"
 )
 
 // HTTP 层测试只覆盖处理器自身的职责：参数解析、身份来源、错误映射与响应形状。
@@ -269,4 +272,65 @@ func TestActivityLogsRejectStatusFilter(t *testing.T) {
 	assert.Equal(t, "SYSTEM.INVALID_REQUEST", env.Code)
 	assert.Contains(t, env.Message, "not supported on activity logs")
 	assert.Zero(t, repo.calls, "非法参数不应打到仓储")
+}
+
+// TestSecurityEventsMissingIdentityReturns500 上下文取不到身份属于装配缺陷：
+// 路由排在鉴权之后，能空到这里只可能是接线漏了——报 400 会把排障方向
+// 引向"客户端参数哪里写错了"的死胡同，与 SetUserRole 已确立的 500 口径合流。
+func TestSecurityEventsMissingIdentityReturns500(t *testing.T) {
+	repo := &stubAuditRepo{}
+	h := NewAuditLogHandler(auditlog.NewQueryService(repo, &stubActivityRepo{}))
+
+	rec := serveAuditRequest(t, h, "/api/v1/auth/security-events", "")
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	env := decodeError(t, rec)
+	assert.Equal(t, "SYSTEM.INTERNAL_ERROR", env.Code)
+}
+
+// TestActivityLogsMissingIdentityReturns500 活动轨迹与 security-events
+// 共用 toAssemblyAppError，两端不能各自翻译出不同的状态码。
+func TestActivityLogsMissingIdentityReturns500(t *testing.T) {
+	repo := &stubActivityRepo{}
+	h := NewAuditLogHandler(auditlog.NewQueryService(&stubAuditRepo{}, repo))
+
+	rec := serveAuditRequest(t, h, "/api/v1/auth/activity-logs", "")
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	env := decodeError(t, rec)
+	assert.Equal(t, "SYSTEM.INTERNAL_ERROR", env.Code)
+	assert.Zero(t, repo.calls, "身份缺失不应打到仓储")
+}
+
+// TestToConditionAppError 钉住"每个查询条件哨兵都有 400 出口"。
+//
+// 漏一个 case 不会编译失败，只会在生产上把客户端的参数错误报成 500——
+// 这张表就是那层保护网：新增哨兵时必须同步登记，测试先于用户发现缺口。
+func TestToConditionAppError(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      error
+		wantMsg string
+	}{
+		{"limit 越界", shared.ErrPageLimitExceeded, "limit must not exceed 100"},
+		{"offset 越界", shared.ErrPageOffsetExceeded, "offset must not exceed 10000"},
+		{"offset 为负", shared.ErrPageOffsetNegative, "offset must not be negative"},
+		{"时间区间反向", shared.ErrTimeRangeInverted, "from must not be later than to"},
+		{"过滤项超限", shared.ErrTooManyFilters, "at most 20 action filters are allowed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := toConditionAppError(tc.in)
+			require.True(t, ok, "哨兵未登记会被透传成 500")
+
+			appErr, isApp := got.(*appErrors.AppError)
+			require.True(t, isApp)
+			assert.Equal(t, http.StatusBadRequest, appErr.HTTPStatus)
+			assert.Equal(t, tc.wantMsg, appErr.Message)
+		})
+	}
+
+	_, ok := toConditionAppError(errors.New("unrelated"))
+	assert.False(t, ok, "无关错误必须交回调用方处理自己的专属映射")
 }

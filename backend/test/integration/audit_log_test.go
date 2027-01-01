@@ -375,13 +375,15 @@ func (s *AuthIntegrationSuite) TestLogEndpointsRejectInvalidParams() {
 		{"时间区间反向", "/api/v1/auth/security-events?from=2026-06-02T00:00:00Z&to=2026-06-01T00:00:00Z", "from must not be later than to"},
 		{"状态非法", "/api/v1/auth/security-events?status=MAYBE", "status must be SUCCESS or FAILED"},
 		{"活动端点拒绝 status 过滤", "/api/v1/auth/activity-logs?status=FAILED", "not supported on activity logs"},
-		{"活动端点同样校验", "/api/v1/auth/activity-logs?limit=0&offset=-1&action=", ""},
+		{"活动端点同样校验", "/api/v1/auth/activity-logs?limit=0&action=", ""},
+		// 负偏移与越界同口径：领域层不静默 clamp，客户端参数错误必须显式拿到 400
+		{"负偏移报错", "/api/v1/auth/activity-logs?offset=-1", "offset must not be negative"},
 	}
 
 	for _, tc := range cases {
 		w := s.getSession(tc.path, accessToken)
 
-		// limit=0/offset=-1 属于“可归一化”的输入，其余必须显式报错
+		// limit=0 属于“可归一化”的缺失输入，负偏移与其余非法值必须显式报错
 		if tc.expect == "" {
 			s.Equal(http.StatusOK, w.Code, "%s 响应体：%s", tc.name, w.Body.String())
 			continue

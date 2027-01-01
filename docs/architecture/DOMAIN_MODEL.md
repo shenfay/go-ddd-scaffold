@@ -256,10 +256,11 @@ func (u *User) GrantRole(role Role) (changed bool, err error) {
 
 **业务规则**：
 - 非法角色直接拒绝，不留“未知角色按普通用户处理”的降级路径
-- 返回 `changed` 而不是只返回 `error`：同值变更若也发事件，
-  审计表会被幂等重试灌满假的角色变更
-- “不能降掉最后一个 admin”需要全表计数，超出单个聚合能看见的范围，
-  因此该守卫放在应用层 `Service.SetUserRole`，实体只负责单次变更的合法性
+- 幂等判定不在调用方手里：应用层的聚合是一次读取的快照，竞态下会过期，
+  真实现里锁内短路既不空写也不发事件（接口回传真实前值供审计 From 使用）
+- “不能降掉最后一个 admin”需要全表计数且必须与写入同临界区，
+  因此该守卫下沉到仓储 `SetUserRoleGuarded` 的单事务内（advisory lock 串行化），
+  实体只负责单次变更的合法性，应用层不再“先 CountByRole 再 UpdateRole”
 
 ## 审计与活动日志聚合（append-only）
 
@@ -310,6 +311,17 @@ log := audit.NewFailed(userID, email, "user.login_failed").
 （worker 被杀、提交后连接中断）会让同一条事件再投递一次，产生**同 action、同发生时间、不同 ID**
 的重复行。审计侧刻意不做覆盖式去重——改写已有记录等价于篡改历史——但下游按条数统计失败登录、
 账号锁定时必须按 `(user_id, action, created_at)` 归并，否则一次事件会被数成两次。
+
+重复行的第二个来源是 **fanOut 的部分失败**：一条事件同时挂审计+活动两个 handler 时，
+任一失败会让整个任务重试，已成功的那个 handler 会把同一事件再写一遍。这是接受
+at-least-once 语义的必然代价，不是缺陷；归并写法对两个来源同样成立：
+
+```sql
+-- 统计"被锁定的账号数"而非"锁定事件行数"
+SELECT count(DISTINCT (user_id, created_at))
+FROM audit_logs
+WHERE action = 'user.account_locked';
+```
 
 ### 查询条件值对象
 

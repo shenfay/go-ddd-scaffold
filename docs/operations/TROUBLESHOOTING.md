@@ -401,8 +401,9 @@ UPDATE users SET email = LOWER(email) WHERE id = '<ROW_ID>';
 | **500** `Authorization is not configured` | 守卫被脱离 `NewRouter` 单独用时 `RouterDeps.Roles` 未注入 | 正常装配下不会见到，见下方“启动期就挂” |
 | **500** 其他 | 角色回查失败（库不可达 / `role` 列不存在） | 先确认迁移 008 已执行 |
 
-装配缺失现在基本不会以 500 的形式出现：`Router.Setup()` 会先跑 `requireAdminDeps()`，
-缺 `Roles` 或 `UserHandler` 直接启动期 panic（`admin routes require ...`）。服务能起来
+装配缺失现在基本不会以 500 的形式出现：`Router.Setup()` 会先跑 `requiredDeps()`，
+缺 `AuthHandler` / `AuditHandler` / `UserHandler` / `TokenService` / `Roles` 中任何一个
+直接启动期 panic（`api routes require ...`）。服务能起来
 就说明 RBAC 依赖已接上，接口返回 403 是真没权限，不是路由挂了空处理器。
 
 ```bash

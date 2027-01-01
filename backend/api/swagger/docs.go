@@ -54,7 +54,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "偏移量，默认 0",
+                        "description": "偏移量，默认 0；须非负且不超过 10000，越界返回 400",
                         "name": "offset",
                         "in": "query"
                     },
@@ -117,6 +117,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -151,7 +157,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "偏移量，默认 0",
+                        "description": "偏移量，默认 0；须非负且不超过 10000，越界返回 400",
                         "name": "offset",
                         "in": "query"
                     },
@@ -224,6 +230,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -262,7 +274,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "偏移量，默认 0",
+                        "description": "偏移量，默认 0；须非负且不超过 10000，越界返回 400",
                         "name": "offset",
                         "in": "query"
                     }
@@ -376,6 +388,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -464,6 +482,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -492,7 +516,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "偏移量，默认 0",
+                        "description": "偏移量，默认 0；须非负且不超过 10000，越界返回 400",
                         "name": "offset",
                         "in": "query"
                     },
@@ -549,6 +573,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -569,9 +599,21 @@ const docTemplate = `{
                 "summary": "List active devices",
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "设备列表",
                         "schema": {
-                            "$ref": "#/definitions/internal_transport_http_handlers.DevicesResponse"
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_transport_http_handlers.DevicesResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "401": {
@@ -609,10 +651,21 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "踢下线成功",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_transport_http_handlers.MessageResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "400": {
@@ -690,8 +743,20 @@ const docTemplate = `{
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "请求体超限",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
                     "423": {
                         "description": "账户已锁定",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "请求过于频繁",
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
@@ -727,7 +792,19 @@ const docTemplate = `{
                     "200": {
                         "description": "退出成功",
                         "schema": {
-                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_transport_http_handlers.MessageResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "401": {
@@ -756,10 +833,21 @@ const docTemplate = `{
                 "summary": "Logout from all devices",
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "全端退出成功",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_transport_http_handlers.MessageResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "401": {
@@ -787,9 +875,21 @@ const docTemplate = `{
                 "summary": "Get current user information",
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "当前用户信息",
                         "schema": {
-                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.UserResponse"
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.UserResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "401": {
@@ -826,19 +926,43 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "刷新成功",
                         "schema": {
-                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.AuthResponse"
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.AuthResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "400": {
-                        "description": "Bad Request",
+                        "description": "请求体缺失或非法 JSON",
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
                     },
                     "401": {
                         "description": "Invalid or expired token",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "请求体超限",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "请求过于频繁",
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
@@ -900,6 +1024,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "请求体超限",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "请求过于频繁",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
+                    },
                     "500": {
                         "description": "服务器内部错误",
                         "schema": {
@@ -933,7 +1069,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "偏移量，默认 0",
+                        "description": "偏移量，默认 0；须非负且不超过 10000，越界返回 400",
                         "name": "offset",
                         "in": "query"
                     },
@@ -1000,6 +1136,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
                         }
+                    },
+                    "500": {
+                        "description": "身份装配缺失（服务端缺陷）",
+                        "schema": {
+                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse"
+                        }
                     }
                 }
             }
@@ -1029,9 +1171,21 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "用户详情",
                         "schema": {
-                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.UserResponse"
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_authentication.UserResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     },
                     "401": {
@@ -1355,6 +1509,14 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_transport_http_handlers.MessageResponse": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_transport_http_handlers.RefreshTokenRequest": {
             "type": "object",
             "required": [
@@ -1380,10 +1542,8 @@ const docTemplate = `{
                     "maxLength": 255
                 },
                 "password": {
-                    "description": "用户密码（8-72字符）",
-                    "type": "string",
-                    "maxLength": 72,
-                    "minLength": 8
+                    "description": "用户密码（长度与强度规则由领域层 ValidatePassword 单一判定）",
+                    "type": "string"
                 }
             }
         }

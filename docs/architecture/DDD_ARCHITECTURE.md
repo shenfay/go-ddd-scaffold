@@ -328,27 +328,25 @@ func (r *UserRepository) FindByID(ctx context.Context, id string) (*user.User, e
 **示例**：
 ```
 internal/transport/
-├── http/
-│   ├── handlers/
-│   │   ├── auth.go         # 认证 Handler
-│   │   ├── audit_log.go    # 安全事件 / 活动轨迹查询（自持 + 管理员）
-│   │   └── user.go         # AdminUserHandler，仅管理员侧能力
-│   ├── middleware/
-│   │   ├── auth.go         # JWT 认证中间件（只回答“你是谁”）
-│   │   ├── ownership.go    # RequireOwnResource / RequireAdmin + RoleProvider / AccessDeniedRecorder 端口
-│   │   ├── cors.go         # 显式白名单，不用 * 通配
-│   │   ├── ratelimit.go    # 令牌桶限流
-│   │   ├── security.go     # 安全响应头 / Body 大小限制
-│   │   ├── prometheus.go   # 指标采集
-│   │   ├── trace_id.go     # Trace ID 中间件
-│   │   ├── swagger.go      # 文档挂载
-│   │   └── error.go        # 错误处理中间件
-│   ├── middleware.go       # 全局中间件装配
-│   ├── router.go           # 路由集中注册（含 /admin 组与 requireAdminDeps 装配守卫）
-│   └── response/
-│       └── response.go     # 统一响应格式
-└── worker/                 # 异步任务（Worker 进程）
-    └── server.go           # Asynq 服务器封装与事件路由绑定
+└── http/
+    ├── handlers/
+    │   ├── auth.go         # 认证 Handler
+    │   ├── audit_log.go    # 安全事件 / 活动轨迹查询（自持 + 管理员）
+    │   └── user.go         # AdminUserHandler，仅管理员侧能力
+    ├── middleware/
+    │   ├── auth.go         # JWT 认证中间件（只回答“你是谁”）
+    │   ├── ownership.go    # RequireOwnResource / RequireAdmin + RoleProvider / AccessDeniedRecorder 端口
+    │   ├── cors.go         # 显式白名单，不用 * 通配
+    │   ├── ratelimit.go    # 令牌桶限流
+    │   ├── security.go     # 安全响应头 / Body 大小限制
+    │   ├── prometheus.go   # 指标采集
+    │   ├── trace_id.go     # Trace ID 中间件
+    │   ├── swagger.go      # 文档挂载
+    │   └── error.go        # 错误处理中间件
+    ├── middleware.go       # 全局中间件装配
+    ├── router.go           # 路由集中注册（含 /admin 组与 requiredDeps 装配守卫）
+    └── response/
+        └── response.go     # 统一响应格式
 ```
 
 **代码示例**：
@@ -849,12 +847,10 @@ internal/
 │   └── audit_log_listener.go     # 审计日志监听器（同步写 DB）
 │
 └── transport/                 # 传输层
-    ├── http/
-    │   ├── handlers/          # HTTP Handler（audit_log.go 查询、user.go 管理端）
-    │   ├── middleware/        # 中间件（ownership.go 承载 RBAC 判定与 RoleProvider）
-    │   └── response/          # 响应工具
-    └── worker/                # 异步任务（Worker 进程）
-        └── server.go          # Asynq 服务器封装
+    └── http/
+        ├── handlers/          # HTTP Handler（audit_log.go 查询、user.go 管理端）
+        ├── middleware/        # 中间件（ownership.go 承载 RBAC 判定与 RoleProvider）
+        └── response/          # 响应工具
 ```
 
 ## 📚 延伸阅读

@@ -12,7 +12,8 @@ GO_LDFLAGS = -X main.Version=$(VERSION) -X main.BuildTime=$(BUILD_TIME) -X main.
 
 # CLI Tool
 CLI_BINARY=go-ddd-scaffold
-CLI_CMD=cmd/cli/main.go
+# 包形式而非单文件：cmd 包内新增文件（如共享 helper）时单文件构建会直接编译失败
+CLI_CMD=cmd/cli
 
 # Help target
 help:
@@ -114,10 +115,13 @@ cli-windows:
 	@echo "CLI built: bin/$(CLI_BINARY)-windows-amd64.exe"
 
 # Install CLI to GOPATH/bin
+# GOPATH 通常不在 make 的环境变量里（只导出了 shell 才可见），直接引用 $(GOPATH) 会展开成空串，
+# cp 目标变成 /bin/，安装静默失败或写到系统目录；以 go env GOPATH 为准（含未设置时的默认值）
 cli-install: cli
 	@echo "Installing CLI to GOPATH/bin..."
-	cp bin/$(CLI_BINARY) $(GOPATH)/bin/
-	@echo "CLI installed. You can now use '$(CLI_BINARY)' command"
+	mkdir -p $(shell go env GOPATH)/bin/
+	cp bin/$(CLI_BINARY) $(shell go env GOPATH)/bin/
+	@echo "CLI installed. You can now use '$(CLI_BINARY)' command (ensure $(shell go env GOPATH)/bin is in PATH)"
 
 # Test CLI
 cli-test: cli

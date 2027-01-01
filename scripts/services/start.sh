@@ -12,7 +12,7 @@
 #   -c, --clean        清理后台进程
 #   -h, --help         显示帮助信息
 
-set -e
+set -euo pipefail
 
 # 颜色定义
 RED='\033[0;31m'
@@ -114,7 +114,11 @@ check_postgresql() {
     PROJECT_ROOT="$( cd "$SCRIPT_DIR/../.." && pwd )"
     local env_file="$PROJECT_ROOT/backend/configs/.env"
     if [ -f "$env_file" ]; then
-        export $(grep -v '^#' "$env_file" | xargs)
+        # 不能用 export $(grep | xargs)：含空格/引号/= 的值会被拆坏，
+        # 与 migrate.sh 同源缺陷，改走 source + allexport
+        set -a
+        . "$env_file"
+        set +a
     fi
     
     # 使用环境变量或默认值
@@ -172,7 +176,7 @@ stop_existing() {
     
     # 停止其他辅助进程
     pkill -f "asynqmon" 2>/dev/null || true
-    pkill -f "cmd/docs/main.go" 2>/dev/null || true
+    pkill -f "go run ./cmd/docs" 2>/dev/null || true
     
     sleep 1
     print_success "已清理现有进程"
@@ -309,7 +313,7 @@ save_pids() {
     local api_pid=$(pgrep -f "go run ./cmd/api")
     local worker_pid=$(pgrep -f "go run ./cmd/worker")
     local asynqmon_pid=$(pgrep -f "asynqmon")
-    local swagger_pid=$(pgrep -f "cmd/docs/main.go")
+    local swagger_pid=$(pgrep -f "go run ./cmd/docs")
     
     cat > /tmp/ddd-scaffold-pids.txt << EOF
 API_PID=$api_pid
@@ -410,8 +414,9 @@ main() {
     echo ""
     
     if [ "$START_MONITOR" = true ]; then
+        # asynqmon 实际启在 8081（避开 API 的 8080），这里曾错打 8080
         echo "  📊 Asynqmon:"
-        echo "     - 监控面板：http://localhost:8080"
+        echo "     - 监控面板：http://localhost:8081"
         echo ""
     fi
     
@@ -434,7 +439,7 @@ main() {
     print_info "提示:"
     echo "  - 查看 API 日志：tail -f /tmp/api.log"
     echo "  - 查看 Worker 日志：tail -f /tmp/worker.log"
-    echo "  - 执行测试流程：./scripts/dev/core-flow-test.sh"
+    echo "  - 执行测试流程：./scripts/testing/core-flow-test.sh"
     echo "  - 停止所有服务：$0 --clean"
     echo ""
     print_success "本地开发环境准备就绪！"

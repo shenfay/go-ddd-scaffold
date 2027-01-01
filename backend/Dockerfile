@@ -2,6 +2,11 @@
 # Go 版本需与 backend/go.mod 的 go 指令保持一致
 FROM golang:1.27-alpine AS development
 
+# 模块代理逃生门：默认保持官方代理（CI 行为不变），境内构建机可用
+# --build-arg GOPROXY=https://goproxy.cn,direct 覆盖，否则 go mod download 会因网络不可达超时
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+
 # 安装必要的工具
 RUN apk add --no-cache git wget ca-certificates
 
@@ -24,10 +29,14 @@ WORKDIR /app/backend
 EXPOSE 8080
 
 # 默认命令（在 docker-compose 中会被覆盖）
-CMD ["go", "run", "./cmd/api/main.go"]
+CMD ["go", "run", "./cmd/api"]
 
 # 生产环境构建
 FROM golang:1.27-alpine AS builder
+
+# 同 development：ARG 不跨阶段继承，需重新声明
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 
 # 安装必要的工具
 RUN apk add --no-cache git ca-certificates
@@ -45,17 +54,19 @@ RUN cd backend && go mod download
 COPY backend/ ./backend/
 
 # 编译 API 服务
-RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/api ./cmd/api/main.go
+RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/api ./cmd/api
 
 # 编译 Worker 服务
-RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/worker ./cmd/worker/main.go
+RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/worker ./cmd/worker
 
 # 编译 CLI（含 migrate 子命令）：让部署环境能在同一个镜像里跑一次性迁移，
 # 不必为了建表再单独准备一套 Go 构建环境
-RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/cli ./cmd/cli/main.go
+RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/cli ./cmd/cli
 
 # 最终镜像
-FROM alpine:latest
+# 钉定版本而非 latest：latest 会随上游滚动，同一份代码在不同日期构建出的运行时不同，
+# 回归无法复现
+FROM alpine:3.21
 
 # 安装必要的运行时依赖
 RUN apk add --no-cache ca-certificates tzdata

@@ -40,8 +40,11 @@ func buildEventBindings(
 	activityLogListener *listener.ActivityLogListener,
 ) []eventBinding {
 	return []eventBinding{
+		// 注册同时进审计与活动：管理员建号需要“谁开了这个账号”的可问责记录（audit），
+		// 而自助注册是常规业务轨迹（activity）。两个监听器对同一条事件各自取所需，
+		// 只挂一个就会让管理端建号在审计时线里完全隐身
 		{constants.EventUserRegistered, func() events.DomainEvent { return &user.UserRegistered{} },
-			activityLogListener.HandleUserRegistered},
+			fanOut(auditLogListener.HandleUserRegistered, activityLogListener.HandleUserRegistered)},
 		{constants.EventUserLoggedIn, func() events.DomainEvent { return &user.UserLoggedIn{} },
 			fanOut(auditLogListener.HandleUserLoggedIn, activityLogListener.HandleUserLoggedIn)},
 		{constants.EventUserLoginFailed, func() events.DomainEvent { return &user.LoginFailed{} },
@@ -75,6 +78,18 @@ func fanOut(handlers ...events.Handler) events.Handler {
 }
 
 func main() {
+	// 退出码统一在全部 defer 跑完后再生效：os.Exit 不会执行 defer，而运行期
+	// 致命错误又必须反映到进程退出码上（supervisor 靠它判断重启）。
+	// 本 defer 在其余 defer 之前注册，按 LIFO 最后执行，于是 sqlDB.Close /
+	// redisClient.Close / logger.Close 都已落定才真正退出。
+	// 启动期（资源还没分配）的致命错误仍保留 log.Fatalf，那时无收尾可做。
+	exitCode := 0
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
+
 	// 1. 加载配置（环境由 APP_ENV 决定）
 	cfg, err := config.Load()
 	if err != nil {
@@ -158,6 +173,11 @@ func main() {
 			Concurrency:    cfg.Asynq.Concurrency,
 			Queues:         physicalQueues,
 			StrictPriority: true,
+			// 内部日志接进统一 logger，并与 logger.level 共用噪声门：
+			// 否则 handler panic / 任务归档这些关键信号会落在 stderr 的自有格式里，
+			// 配了文件输出时排障要跨两个输出源对时间线
+			Logger:   asynqLogger{},
+			LogLevel: asynqLogLevel(cfg.Logger.Level),
 		},
 	)
 
@@ -165,18 +185,30 @@ func main() {
 		" queues=", strings.Join(messaging.PhysicalQueueNames(cfg.Asynq.Namespace, cfg.Asynq.Queues), ","))
 
 	// 8. 启动 Worker
+	// 运行期致命错误经 runErr 回 main 统一收尾：在 goroutine 里 log.Fatalf 等于
+	// 直接 os.Exit，会跳过全部 defer（sqlDB.Close / redisClient.Close / logger.Close），
+	// 日志缓冲区里未落盘的条目与待释放的连接池一并丢失
+	runErr := make(chan error, 1)
 	go func() {
 		logger.Info("Starting Asynq Worker processor...")
 		if err := srv.Run(mux); err != nil {
 			logger.Error("Failed to run Asynq server: ", err)
-			log.Fatalf("Failed to run Asynq server: %v", err)
+			runErr <- err
 		}
 	}()
 
-	// 9. 等待中断信号
+	// 9. 等待中断信号，或等 Asynq 自己跑失败
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+
+	select {
+	case sig := <-quit:
+		logger.Info("Received signal: ", sig.String())
+	case err := <-runErr:
+		// 不在 goroutine 里直接退出：先把下面的优雅关闭走完再置退出码
+		logger.Error("Asynq server stopped unexpectedly: ", err)
+		exitCode = 1
+	}
 
 	logger.Info("Shutting down worker...")
 

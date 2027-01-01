@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -29,6 +30,7 @@ import (
 	transhttp "github.com/shenfay/go-ddd-scaffold/internal/transport/http"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/handlers"
 	"github.com/shenfay/go-ddd-scaffold/internal/transport/http/middleware"
+	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 	pkglogger "github.com/shenfay/go-ddd-scaffold/pkg/logger"
 	"github.com/shenfay/go-ddd-scaffold/pkg/metrics"
 
@@ -57,6 +59,18 @@ import (
 // @description 使用 JWT Token，格式：Bearer {token}
 
 func main() {
+	// 退出码统一在全部 defer 跑完后再生效：os.Exit 不执行 defer，而运行期致命错误
+	// （监听端口失败、优雅关闭超时）又必须反映到退出码上，supervisor 靠它判断是否重启。
+	// 本 defer 在其余 defer 之前注册，按 LIFO 最后执行，因此 pkglogger.Close /
+	// redisClient.Close / asynqClient.Close / sqlDB.Close 都已落定才真正退出。
+	// 启动期（资源还没分配）的致命错误仍保留 log.Fatalf，那时无收尾可做。
+	exitCode := 0
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
+
 	// 1. 加载配置（环境由 APP_ENV 决定）
 	cfg, err := config.Load()
 	if err != nil {
@@ -76,10 +90,21 @@ func main() {
 	pkglogger.Info("✓ Prometheus metrics initialized")
 
 	// 4. 初始化数据库
-	db, err := initDatabase(cfg.Database, m)
+	// monitorCtx 专门用来停掉连接池监控 goroutine：没有停止通道时它是 `for range ticker.C`，
+	// 永不退出且始终持有 *sql.DB，关闭时反而把已释放的连接池踩一遍
+	monitorCtx, stopPoolMonitor := context.WithCancel(context.Background())
+	defer stopPoolMonitor()
+
+	db, sqlDB, err := initDatabase(monitorCtx, cfg.Database, m)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
+	// 与 worker 对称：gorm 的 Close 不等于连接池释放，必须显式关掉 *sql.DB
+	defer func() {
+		if err := sqlDB.Close(); err != nil {
+			pkglogger.Warnw("Failed to close database connection pool", "error", err.Error())
+		}
+	}()
 
 	// 5. 初始化 Redis
 	redisClient, err := persistence.NewRedis(persistence.RedisConfig{
@@ -185,6 +210,15 @@ func main() {
 	})
 
 	// 14. 创建并配置路由器
+	// 队列巡检器只读不写，供 /health/ready 判断 default 队列是否积压；
+	// 与 asynqClient 同一 Redis 实例口径，凭据沿用 redis 段
+	asynqInspector := asynq.NewInspector(asynq.RedisClientOpt{
+		Addr:     cfg.Asynq.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+	})
+	defer asynqInspector.Close()
+
 	apiRouter := transhttp.NewRouter(engine, transhttp.RouterDeps{
 		AuthHandler:  authHandler,
 		AuditHandler: auditHandler,
@@ -193,6 +227,14 @@ func main() {
 		RateLimits:   limiters.routerLimits(),
 		Roles:        userService,
 		Denials:      denialRecorder,
+		// 物理队列名必须由装配方换算：pkg/health 不得 import internal，
+		// 裸写逻辑名探的是本部署根本没在用的键，积压告警永远静默
+		Health: &transhttp.HealthDeps{
+			DB:        db,
+			Redis:     redisClient,
+			Inspector: asynqInspector,
+			QueueName: messaging.PhysicalQueue(cfg.Asynq.Namespace, constants.QueueDefault),
+		},
 	})
 	apiRouter.Setup()
 
@@ -206,17 +248,27 @@ func main() {
 	}
 
 	// 16. 在 goroutine 中启动服务器
+	// 运行期失败经 srvErr 回 main：在 goroutine 里 log.Fatalf 等于直接 os.Exit(2)，
+	// 跳过 main 里全部 defer（日志不落盘、连接池不关），而"端口被占"恰恰是最常见的启动失败
+	srvErr := make(chan error, 1)
 	go func() {
 		log.Printf("Starting server on port %s", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("Failed to start server: %v", err)
+			srvErr <- err
 		}
 	}()
 
-	// 17. 等待中断信号
+	// 17. 等待中断信号，或等 HTTP 服务自己跑失败
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+
+	select {
+	case sig := <-quit:
+		log.Println("Received signal:", sig.String())
+	case err := <-srvErr:
+		pkglogger.Errorw("HTTP server stopped unexpectedly", "error", err.Error())
+		exitCode = 1
+	}
 
 	log.Println("Shutting down server...")
 
@@ -225,21 +277,31 @@ func main() {
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+		// 超时时仍有连接未排空：后面的 defer 会统一释放监听与连接池，
+		// 这里只记录并置退出码，不再 Fatalf——那会让收尾全部落空
+		pkglogger.Errorw("Server forced to shutdown", "error", err.Error())
+		exitCode = 1
 	}
 
 	log.Println("Server stopped gracefully")
 }
 
 // ginMode 将配置的 server.mode 映射为 gin 运行模式
+//
+// 未知取值落到 Release 而不是 Debug：Debug 模式下 gin 会打印完整路由表与请求细节，
+// 而本服务 Swagger 的开关就是 Debug 模式——一个配置笔误（如写成 "Production"）
+// 就会把接口清单整体暴露到公网，这类 fail-open 默认值必须反过来。
 func ginMode(mode string) string {
 	switch mode {
-	case "release":
-		return gin.ReleaseMode
+	case "debug":
+		return gin.DebugMode
 	case "test":
 		return gin.TestMode
+	case "release":
+		return gin.ReleaseMode
 	default:
-		return gin.DebugMode
+		pkglogger.Warnw(`unknown server.mode, falling back to release`, "mode", mode)
+		return gin.ReleaseMode
 	}
 }
 
@@ -301,16 +363,20 @@ func toMiddlewareCORS(cfg config.CORSConfig) middleware.CORSConfig {
 	}
 }
 
-// initDatabase 初始化数据库连接
-func initDatabase(cfg config.DatabaseConfig, m *metrics.Metrics) (*gorm.DB, error) {
+// initDatabase 初始化数据库连接，并回传 *sql.DB 供退出时释放连接池。
+//
+// ctx 只用于停掉连接池监控 goroutine：没有停止通道时它是 `for range ticker.C`，
+// 永不退出且始终持有 *sql.DB，连接池被关掉后它仍在 Stats()（database/sql 对已关库
+// 返回零值统计且不报错），于是监控面板上留下"健康但恒零"的假信号。
+func initDatabase(ctx context.Context, cfg config.DatabaseConfig, m *metrics.Metrics) (*gorm.DB, *sql.DB, error) {
 	db, err := gorm.Open(postgres.Open(cfg.DSN()), repository.NewGORMConfig(nil))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sqlDB, err := db.DB()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 设置连接池参数
@@ -323,13 +389,18 @@ func initDatabase(cfg config.DatabaseConfig, m *metrics.Metrics) (*gorm.DB, erro
 		go func() {
 			ticker := time.NewTicker(10 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
-				stats := sqlDB.Stats()
-				m.UpdateDBConnections(stats.OpenConnections, stats.MaxOpenConnections)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					stats := sqlDB.Stats()
+					m.UpdateDBConnections(stats.OpenConnections, stats.MaxOpenConnections)
+				}
 			}
 		}()
 	}
 
 	log.Println("Database connection established")
-	return db, nil
+	return db, sqlDB, nil
 }

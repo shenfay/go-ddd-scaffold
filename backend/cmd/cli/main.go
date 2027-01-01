@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strconv"
 
@@ -38,14 +39,18 @@ func main() {
 	}
 
 	// 构造 DSN (postgres://user:password@host:port/dbname?sslmode=disable)
-	dsn := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		cfg.Database.User,
-		cfg.Database.Password,
-		cfg.Database.Host,
-		cfg.Database.Port,
-		cfg.Database.Name,
-		cfg.Database.SSLMode,
-	)
+	//
+	// 必须用 net/url 组装而不是 fmt 拼接：密码里只要出现 @ : / # 中任何一个保留字符，
+	// 手拼的结果就会被解析器误切（如 p@ss 把后半段当成 host），表现为"连不上库"
+	// 却报一句不相干的错。url.UserPassword 会对 userinfo 做百分号转义。
+	dbURL := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(cfg.Database.User, cfg.Database.Password),
+		Host:     fmt.Sprintf("%s:%d", cfg.Database.Host, cfg.Database.Port),
+		Path:     cfg.Database.Name,
+		RawQuery: "sslmode=" + url.QueryEscape(cfg.Database.SSLMode),
+	}
+	dsn := dbURL.String()
 
 	m, err := migrate.New("file://migrations", dsn)
 	if err != nil {

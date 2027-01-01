@@ -8,25 +8,11 @@ import (
 	ginSwagger "github.com/swaggo/gin-swagger"
 )
 
-// @title           Go DDD Scaffold API
-// @version         1.0
-// @description     生产级 DDD 脚手架项目的 API 文档，包含用户认证、事件驱动等核心功能。
-// @termsOfService  http://swagger.io/terms/
-
-// @contact.name   API Support
-// @contact.url    http://www.github.com/shenfay/go-ddd-scaffold
-// @contact.email  support@example.com
-
-// @license.name   MIT
-// @license.url    https://opensource.org/licenses/MIT
-
-// @host      localhost:8080
-// @BasePath  /api/v1
-
-// @securityDefinitions.apikey BearerAuth
-// @in header
-// @name Authorization
-// @description 使用 JWT Token，格式：Bearer {token}
+// 本进程只提供 Swagger UI，不参与文档生成：`make swagger gen` 以
+// `swag init -g cmd/api/main.go` 为唯一入口，通用文档注解（title / version /
+// host / basePath / securityDefinitions）的唯一来源是 cmd/api/main.go。
+// 这里曾有一份逐行相同的注解副本，改标题只改一处就会让产物与预期漂移，
+// 因此删除——新增或调整通用注解请只改 cmd/api/main.go。
 
 func main() {
 	r := gin.Default()

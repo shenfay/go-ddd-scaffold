@@ -17,6 +17,18 @@ x-app-environment: &app-environment
   # 密钥不入仓：由宿主环境或仓库根 .env 提供，缺失时 compose 直接报错而不是带着弱密钥跑起来
   APP_JWT_SECRET: ${APP_JWT_SECRET:?请设置 APP_JWT_SECRET（可用 make gen-secret 生成）}
 
+# 后端镜像构建：三个服务共用同一 Dockerfile 的 development 阶段——最终阶段是
+# alpine 运行镜像，没有 Go 工具链；而下面三个服务的 command 都是 `go run ...`，
+# 必须落在带工具链的 development 阶段上。
+# GOPROXY 透传宿主环境变量（境内构建机 export GOPROXY=https://goproxy.cn 即可），
+# 未设置时用官方代理，与直接 docker build 的默认值一致。
+x-backend-build: &backend-build
+  context: .
+  dockerfile: backend/Dockerfile
+  target: development
+  args:
+    GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+
 services:
   # PostgreSQL 数据库
   postgres:
@@ -28,7 +40,8 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      - "5432:5432"
+      # 只绑回环：开发库不设防，暴露到 0.0.0.0 等于把 postgres 交给整个网段
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       # 不挂 migrations 到 /docker-entrypoint-initdb.d：initdb 会把 .down.sql 也按字典序执行，
@@ -49,7 +62,8 @@ services:
     restart: unless-stopped
     command: redis-server --appendonly yes
     ports:
-      - "6379:6379"
+      # Redis 未配置 requirepass，同样只绑回环（口径见 docs/deployment/DOCKER_DEPLOYMENT.md）
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -63,9 +77,7 @@ services:
   # 迁移服务：一次性把 schema 建好，api/worker 等它跑完再启动。
   # 单独成服务而不是附在 api 的 command 里，是为了让 worker 也获得同样的启动屏障。
   migrate:
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
+    build: *backend-build
     container_name: ddd-scaffold-migrate
     restart: "no"
     environment: *app-environment
@@ -73,7 +85,7 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - ..:/app
+      - .:/app
       - /go/pkg/mod
     command: >
       sh -c "
@@ -85,9 +97,7 @@ services:
 
   # API 服务
   api:
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
+    build: *backend-build
     container_name: ddd-scaffold-api
     restart: unless-stopped
     environment:
@@ -104,15 +114,17 @@ services:
       migrate:
         condition: service_completed_successfully
     volumes:
-      - ..:/app
+      - .:/app
       - /go/pkg/mod
     command: >
       sh -c "
         cd /app/backend &&
-        go run ./cmd/api/main.go
+        go run ./cmd/api
       "
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      # --spider 发的是 HEAD，而 gin 只注册了 GET /health，探针会恒 404；
+      # 用 -O /dev/null 强制 GET 并丢弃响应体
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8080/health"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -122,9 +134,7 @@ services:
 
   # Worker 服务
   worker:
-    build:
-      context: ..
-      dockerfile: backend/Dockerfile
+    build: *backend-build
     container_name: ddd-scaffold-worker
     restart: unless-stopped
     environment:
@@ -138,12 +148,12 @@ services:
       migrate:
         condition: service_completed_successfully
     volumes:
-      - ..:/app
+      - .:/app
       - /go/pkg/mod
     command: >
       sh -c "
         cd /app/backend &&
-        go run ./cmd/worker/main.go
+        go run ./cmd/worker
       "
     networks:
       - ddd-scaffold-network

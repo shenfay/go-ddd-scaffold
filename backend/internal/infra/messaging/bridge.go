@@ -12,14 +12,17 @@ import (
 // DomainToIntegrationBridge 领域事件到集成事件的桥接器
 // 订阅 InProcessBus 中的领域事件，转换为 Asynq 集成任务入队
 type DomainToIntegrationBridge struct {
-	client   *asynq.Client
-	queueMap map[constants.EventName]constants.QueueName
+	client    *asynq.Client
+	queueMap  map[constants.EventName]constants.QueueName
+	namespace string
 }
 
-// NewBridge 创建桥接器
-func NewBridge(client *asynq.Client) *DomainToIntegrationBridge {
+// NewBridge 创建桥接器。namespace 取 asynq.namespace，用于把逻辑队列名换成
+// 带部署前缀的物理队列名；传空则回落默认前缀（见 queue.go）。
+func NewBridge(client *asynq.Client, namespace string) *DomainToIntegrationBridge {
 	return &DomainToIntegrationBridge{
-		client: client,
+		client:    client,
+		namespace: namespace,
 		queueMap: map[constants.EventName]constants.QueueName{
 			constants.EventUserRegistered:     constants.QueueDefault,
 			constants.EventUserLoggedIn:       constants.QueueDefault,
@@ -61,7 +64,8 @@ func (b *DomainToIntegrationBridge) enqueue(ctx context.Context, eventName const
 
 	_, err = b.client.EnqueueContext(ctx,
 		asynq.NewTask(string(eventName), payload),
-		asynq.Queue(string(queue)),
+		// 物理队列名：worker 侧按同一规则注册，两边必须一致
+		asynq.Queue(PhysicalQueue(b.namespace, queue)),
 		asynq.MaxRetry(maxRetry),
 	)
 	return err

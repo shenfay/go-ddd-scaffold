@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
+	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
 )
 
 // validSecret 满足 MinSecretLength 且不含占位特征的测试密钥
@@ -43,6 +44,8 @@ func chdirToBackend(t *testing.T) {
 
 func TestLoadWithEnvDevelopment(t *testing.T) {
 	chdirToBackend(t)
+	// 断言的是 yaml 里的值，开发 shell 里残留的前缀会把这条断言带偏
+	clearEnv(t, "APP_ASYNQ_NAMESPACE")
 	t.Setenv("APP_JWT_SECRET", validSecret)
 
 	cfg, err := LoadWithEnv("development")
@@ -64,6 +67,8 @@ func TestLoadWithEnvDevelopment(t *testing.T) {
 	assert.Equal(t, []string{"http://localhost:3000", "http://localhost:8080"}, cfg.CORS.AllowedOrigins)
 	assert.Equal(t, 60, cfg.RateLimit.General.Rate)
 	assert.Equal(t, map[string]int{"critical": 6, "default": 3, "low": 1}, cfg.Asynq.Queues)
+	// 队列前缀必须解析出来：丢了它，同 Redis 上的两套部署会互抢任务
+	assert.Equal(t, "go_ddd_scaffold", cfg.Asynq.Namespace)
 }
 
 func TestLoadWithEnvOverrides(t *testing.T) {
@@ -77,6 +82,7 @@ func TestLoadWithEnvOverrides(t *testing.T) {
 	t.Setenv("APP_RATE_LIMIT_ENABLED", "false")
 	t.Setenv("APP_AUTH_MAX_DEVICES_PER_USER", "8")
 	t.Setenv("APP_AUTH_ENFORCE_SESSION_ALIVE", "true")
+	t.Setenv("APP_ASYNQ_NAMESPACE", "crm_staging")
 
 	cfg, err := LoadWithEnv("development")
 	require.NoError(t, err)
@@ -89,6 +95,7 @@ func TestLoadWithEnvOverrides(t *testing.T) {
 	assert.False(t, cfg.RateLimit.Enabled)
 	assert.Equal(t, 8, cfg.Auth.MaxDevicesPerUser)
 	assert.True(t, cfg.Auth.EnforceSessionAlive)
+	assert.Equal(t, "crm_staging", cfg.Asynq.Namespace)
 }
 
 func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
@@ -101,6 +108,7 @@ func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
 		"APP_AUTH_ENFORCE_SESSION_ALIVE",
 		"APP_AUTH_MAX_FAILED_ATTEMPTS",
 		"APP_AUTH_LOCKOUT_DURATION",
+		"APP_ASYNQ_NAMESPACE",
 	)
 	t.Setenv("APP_JWT_SECRET", validSecret)
 
@@ -114,6 +122,8 @@ func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
 	// 锁定阈值与领域默认值同源：否则“配置写一套、实体兜底一套”会静默分叉
 	assert.Equal(t, user.DefaultMaxFailedAttempts, cfg.Auth.MaxFailedAttempts)
 	assert.Equal(t, user.DefaultLockoutDuration, cfg.Auth.LockoutDuration)
+	// 队列前缀的内置默认与常量同源，下游只改 yaml 不改代码也能换隔离域
+	assert.Equal(t, constants.AsynqNamespace, cfg.Asynq.Namespace)
 }
 
 // TestLoadIsRepeatable viper 是全局单例，LoadWithEnv 必须自己清场。
@@ -216,5 +226,91 @@ func TestValidate(t *testing.T) {
 		_, err := LoadWithEnv("development")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "auth.max_devices_per_user")
+	})
+
+	// 空前缀等于放弃队列隔离，比报错更难查：任务会在 Redis 里静默积压。
+	// 只能直接喂 Validate：viper 默认忽略空值环境变量（AllowEmptyEnv=false），
+	// 走 Load 路径根本覆写不掉 yaml 里的值。
+	t.Run("空队列前缀被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+
+		cfg.Asynq.Namespace = ""
+		err = cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.namespace")
+	})
+
+	t.Run("队列前缀含花括号被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_ASYNQ_NAMESPACE", "bad{ns")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.namespace")
+	})
+
+	t.Run("非法日志格式被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		t.Setenv("APP_LOGGER_FORMAT", "text")
+		_, err := LoadWithEnv("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "logger.format")
+	})
+
+	// 队列表只能通过 yaml 改（未入 envBindings），因此下面几个用例
+	// 统一采取“先 Load 成功再直接破坏字段”的写法
+	t.Run("空队列表被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+
+		// asynq 收到空 Queues 不报错，而是回落到不带前缀的裸 default
+		cfg.Asynq.Queues = nil
+		err = cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.queues")
+	})
+
+	t.Run("队列名含花括号被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+
+		cfg.Asynq.Queues = map[string]int{"critical": 6, "bad{queue": 3, "low": 1}
+		err = cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.queues")
+	})
+
+	t.Run("零权重队列被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+
+		// 权重 <=0 会被 asynq 静默丢弃，该队列的任务永远不被消费
+		cfg.Asynq.Queues = map[string]int{"critical": 6, "default": 0, "low": 1}
+		err = cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.queues.default")
+	})
+
+	t.Run("漏配逻辑队列被拒绝", func(t *testing.T) {
+		chdirToBackend(t)
+		t.Setenv("APP_JWT_SECRET", validSecret)
+		cfg, err := LoadWithEnv("development")
+		require.NoError(t, err)
+
+		// 重新赋值而不是 delete 原 map：避免改到 viper 默认值缓存里的那一份
+		cfg.Asynq.Queues = map[string]int{"critical": 6, "default": 3}
+		err = cfg.Validate("development")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "asynq.queues 缺少队列")
 	})
 }

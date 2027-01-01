@@ -21,6 +21,8 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
+	"github.com/shenfay/go-ddd-scaffold/pkg/constants"
+	"github.com/shenfay/go-ddd-scaffold/pkg/logger"
 )
 
 // EnvPrefix 环境变量统一前缀，避免与宿主环境其他变量冲突
@@ -112,7 +114,11 @@ type JWTConfig struct {
 // AsynqConfig Asynq 异步任务配置
 // 队列权重（critical/default/low）仅在配置文件中维护，不通过环境变量下发
 type AsynqConfig struct {
-	Addr        string         `mapstructure:"addr"`
+	Addr string `mapstructure:"addr"`
+	// Namespace 队列名的部署前缀，物理队列名为 <namespace>:<逻辑名>。
+	// 同一 Redis 上的多套部署（分支、环境、临时实例）靠它互不抢任务，
+	// 生产端与消费端必须取同一值，否则表现是任务永远不被消费。
+	Namespace   string         `mapstructure:"namespace"`
 	Concurrency int            `mapstructure:"concurrency"`
 	Queues      map[string]int `mapstructure:"queues"`
 }
@@ -122,6 +128,18 @@ type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
 	Format     string `mapstructure:"format"` // json, console
 	OutputPath string `mapstructure:"output_path"`
+}
+
+// ToLoggerConfig 转成 pkg/logger 的初始化参数，三个字段必须全部下发。
+//
+// 转换放在 config 侧而不是 logger 侧，是为了让 pkg/logger 不反向依赖 internal；
+// api 与 worker 共用它，避免出现两处各自拼一半的初始化参数。
+func (c LoggerConfig) ToLoggerConfig() logger.Config {
+	return logger.Config{
+		Level:      c.Level,
+		Format:     c.Format,
+		OutputPath: c.OutputPath,
+	}
 }
 
 // CORSConfig 跨域配置
@@ -196,7 +214,7 @@ var envBindings = []string{
 	"database.max_idle_conns", "database.conn_max_lifetime",
 	"redis.addr", "redis.password", "redis.db", "redis.pool_size",
 	"jwt.secret", "jwt.access_expire", "jwt.refresh_expire", "jwt.issuer",
-	"asynq.addr", "asynq.concurrency",
+	"asynq.addr", "asynq.namespace", "asynq.concurrency",
 	"logger.level", "logger.format", "logger.output_path",
 	"cors.allowed_origins", "cors.allowed_methods", "cors.allowed_headers",
 	"cors.allow_credentials", "cors.max_age",
@@ -346,8 +364,40 @@ func (c *Config) Validate(env string) error {
 	if c.Asynq.Addr == "" {
 		fail("asynq.addr 不能为空")
 	}
+	if c.Asynq.Namespace == "" {
+		fail("asynq.namespace 不能为空（留空会让本部署与同 Redis 上的其它部署共用队列）")
+	}
+	// 队列名会被嵌进 Redis 键的 hash tag asynq:{<ns>:<queue>}:...，
+	// 花括号与空白会直接破坏键名，集群下还会把 key 打散到不同 slot
+	if strings.ContainsAny(c.Asynq.Namespace, "{} ") {
+		fail("asynq.namespace 不能包含花括号或空白字符，当前为 %q", c.Asynq.Namespace)
+	}
 	if c.Asynq.Concurrency <= 0 {
 		fail("asynq.concurrency 必须大于 0")
+	}
+	// 队列表本身：asynq 建 server 时会把空白队列名与权重 <=0 的项静默丢弃
+	// （server.go 里直接 continue），丢掉后整表为空就回落 defaultQueueConfig，
+	// 而那是个不带部署前缀的裸 default 队列——绕开了本要防止的跨部署抢任务
+	if len(c.Asynq.Queues) == 0 {
+		fail("asynq.queues 不能为空（空表会让 worker 回落到裸 default 队列）")
+	}
+	// 队列名同样会进 Redis 键的 hash tag，校验规则与 namespace 同源
+	for name, weight := range c.Asynq.Queues {
+		if strings.TrimSpace(name) == "" {
+			fail("asynq.queues 存在空队列名")
+		}
+		if strings.ContainsAny(name, "{} ") {
+			fail("asynq.queues 的队列名 %q 不能包含花括号或空白字符", name)
+		}
+		if weight <= 0 {
+			fail("asynq.queues.%s 的权重必须大于 0，当前为 %d", name, weight)
+		}
+	}
+	// 漏一个逻辑队列不是报错而是静默积压，所以在本进程启动时就拦下
+	for _, queue := range constants.AllQueues {
+		if _, ok := c.Asynq.Queues[string(queue)]; !ok {
+			fail("asynq.queues 缺少队列 %q（worker 只消费本表列出的队列）", queue)
+		}
 	}
 
 	// Logger
@@ -355,6 +405,13 @@ func (c *Config) Validate(env string) error {
 	case "debug", "info", "warn", "error":
 	default:
 		fail("logger.level 必须是 debug/info/warn/error，当前为 %q", c.Logger.Level)
+	}
+	// 不校 format 的话，拼错的值会静默走到 encoder 的报错分支，
+	// 而那时已经是日志系统初始化阶段，配置报错的上下文已经丢了
+	switch strings.ToLower(strings.TrimSpace(c.Logger.Format)) {
+	case "json", "console":
+	default:
+		fail("logger.format 必须是 json/console，当前为 %q", c.Logger.Format)
 	}
 
 	// CORS：通配来源与凭据同时开启会被浏览器拒绝，且属高危配置
@@ -479,6 +536,7 @@ func setDefaults() {
 
 	// Asynq
 	viper.SetDefault("asynq.addr", "localhost:6379")
+	viper.SetDefault("asynq.namespace", constants.AsynqNamespace)
 	viper.SetDefault("asynq.concurrency", 10)
 	viper.SetDefault("asynq.queues", map[string]int{"critical": 6, "default": 3, "low": 1})
 

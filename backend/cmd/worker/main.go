@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/hibiken/asynq"
@@ -15,6 +16,7 @@ import (
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/user"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/config"
+	"github.com/shenfay/go-ddd-scaffold/internal/infra/messaging"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/persistence"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/repository"
 	"github.com/shenfay/go-ddd-scaffold/internal/listener"
@@ -79,11 +81,11 @@ func main() {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	// 2. 初始化日志系统
-	if err := logger.Init(cfg.Logger.Level); err != nil {
+	// 2. 初始化日志系统（与 api 取同一份配置映射，两边日志格式一致）
+	if err := logger.Init(cfg.Logger.ToLoggerConfig()); err != nil {
 		log.Fatalf("Failed to initialize logger: %v", err)
 	}
-	defer logger.Sync()
+	defer logger.Close()
 
 	logger.Info("Starting Asynq Worker...")
 
@@ -143,6 +145,9 @@ func main() {
 	}
 
 	// 7. 创建 Asynq 服务器（队列权重由配置下发）
+	// 注册的是带部署前缀的物理队列名，与 API 侧入队同一套换算，
+	// 两边不一致时任务不会报错、只会在 Redis 里静默积压，所以把物理名打出来
+	physicalQueues := messaging.PhysicalQueues(cfg.Asynq.Namespace, cfg.Asynq.Queues)
 	srv := asynq.NewServer(
 		asynq.RedisClientOpt{
 			Addr:     cfg.Asynq.Addr,
@@ -151,12 +156,13 @@ func main() {
 		},
 		asynq.Config{
 			Concurrency:    cfg.Asynq.Concurrency,
-			Queues:         cfg.Asynq.Queues,
+			Queues:         physicalQueues,
 			StrictPriority: true,
 		},
 	)
 
-	logger.Info("Asynq server created with concurrency=", cfg.Asynq.Concurrency)
+	logger.Info("Asynq server created with concurrency=", cfg.Asynq.Concurrency,
+		" queues=", strings.Join(messaging.PhysicalQueueNames(cfg.Asynq.Namespace, cfg.Asynq.Queues), ","))
 
 	// 8. 启动 Worker
 	go func() {

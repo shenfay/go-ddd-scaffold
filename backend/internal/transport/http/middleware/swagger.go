@@ -32,7 +32,10 @@ func RegisterSwagger(engine *gin.Engine, config SwaggerConfig) {
 		return
 	}
 
-	log.Println("Swagger UI available at http://localhost:8080" + config.BasePath + "/index.html")
+	// 只打相对路径，不把 host:port 写进日志：端口来自 server.port，这里硬编码
+	// 8080 在任何非默认端口的部署上都与真实地址不符；监听地址由启动日志自己
+	// 负责，两处不会说两套话。
+	log.Println("Swagger UI available at " + config.BasePath + "/index.html")
 
 	// 注册 Swagger 路由组
 	swaggerGroup := engine.Group(config.BasePath)

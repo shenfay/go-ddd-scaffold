@@ -11,6 +11,9 @@ x-app-environment: &app-environment
   APP_DATABASE_SSL_MODE: disable
   APP_REDIS_ADDR: redis:6379
   APP_ASYNQ_ADDR: redis:6379
+  # 队列名前缀：api 与 worker 必须同值（共用本锚点天然一致）。多套 stack 指向
+  # 同一个 Redis 时请改成各自环境的名字，否则 worker 会跨部署消费任务，审计落到错的库。
+  APP_ASYNQ_NAMESPACE: go_ddd_scaffold
   # 密钥不入仓：由宿主环境或仓库根 .env 提供，缺失时 compose 直接报错而不是带着弱密钥跑起来
   APP_JWT_SECRET: ${APP_JWT_SECRET:?请设置 APP_JWT_SECRET（可用 make gen-secret 生成）}
 

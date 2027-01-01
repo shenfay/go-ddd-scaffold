@@ -63,11 +63,11 @@ func main() {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	// 2. 初始化日志系统
-	if err := pkglogger.Init(cfg.Logger.Level); err != nil {
+	// 2. 初始化日志系统（level/format/output 三项均由配置下发）
+	if err := pkglogger.Init(cfg.Logger.ToLoggerConfig()); err != nil {
 		log.Fatalf("Failed to initialize logger: %v", err)
 	}
-	defer pkglogger.Sync() // 优雅关闭，确保所有日志写入磁盘
+	defer pkglogger.Close() // 优雅关闭，确保所有日志写入磁盘
 
 	pkglogger.Info("Starting application initialization...")
 
@@ -114,7 +114,7 @@ func main() {
 	// 7. 创建进程内事件总线 + 桥接器
 	inProcessBus := events.NewInProcessBus()
 
-	bridge := messaging.NewBridge(asynqClient)
+	bridge := messaging.NewBridge(asynqClient, cfg.Asynq.Namespace)
 	bridge.SubscribeTo(inProcessBus)
 	pkglogger.Info("✓ InProcessBus and Bridge initialized")
 

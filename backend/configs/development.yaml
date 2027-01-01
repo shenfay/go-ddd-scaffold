@@ -41,6 +41,9 @@ jwt:
 
 asynq:
   addr: localhost:6379
+  # 队列名前缀：物理队列名为 <namespace>:critical / :default / :low。
+  # 下游项目改名后，同 Redis 上的模板与本项目的 worker 就不会互抢任务。
+  namespace: go_ddd_scaffold
   concurrency: 10
   queues:
     critical: 6

@@ -30,6 +30,16 @@ const (
 	RedisKeyPasswordReset     = RedisKeyPrefix + "password_reset:"
 )
 
+// AsynqNamespace Asynq 队列名的部署前缀默认值，可由 asynq.namespace 覆盖。
+//
+// asynq 的 Redis 键形如 asynq:{<队列名>}:pending（internal/base.QueueKeyPrefix），
+// v0.26 尚未提供 RedisClientOpt.Namespace，队列名因此是唯一能改的隔离位。缺了它，
+// 同一 Redis 上另一套部署的 worker 会按自己的库配置消费掉本部署的任务，表现是
+// “事件入队成功却从没落进本库的审计表”，而生产端与消费端日志都一切正常。
+//
+// 值与 RedisKeyPrefix 同源（去掉尾冒号），改名只改一处即可——这条约束由单测守着。
+const AsynqNamespace = "go_ddd_scaffold"
+
 // EventName 领域事件名称类型
 type EventName string
 
@@ -70,3 +80,10 @@ const (
 	QueueDefault  QueueName = "default"
 	QueueLow      QueueName = "low"
 )
+
+// AllQueues 本模板声明使用的全部门队名。
+//
+// asynq.Server 只轮询 Config.Queues 里列出的队列，配置漏掉一个不会报错，
+// 投进该队列的任务只是永远不被消费。配置校验以本表为准检查覆盖度，
+// 新增队列名时同步加进来即可。
+var AllQueues = []QueueName{QueueCritical, QueueDefault, QueueLow}

@@ -6,6 +6,7 @@
 
 - [领域模型概览](#领域模型概览)
 - [用户聚合（User Aggregate）](#用户聚合user-aggregate)
+- [审计与活动日志聚合（append-only）](#审计与活动日志聚合append-only)
 - [值对象设计](#值对象设计)
 - [领域事件](#领域事件)
 - [仓储接口](#仓储接口)
@@ -221,6 +222,98 @@ func (u *User) VerifyEmail() {
 
 **使用场景**：
 - 用户点击邮箱验证链接后调用
+
+## 审计与活动日志聚合（append-only）
+
+两个独立上下文，各自一个聚合根，代码位置：
+
+| 上下文 | 位置 | 事实来源 | 保留策略 |
+|--------|------|----------|----------|
+| 审计（安全事件） | `internal/domain/audit` | `audit_logs` 表 | 长期保留，可作合规证据 |
+| 活动（用户轨迹） | `internal/domain/activity` | `activity_logs` 表 | 30–90 天可清理，可随账号删除 |
+
+**为什么不合成一个 `domain/log`**：两者的不变量不同。审计的核心约束是“不可改写”，
+活动日志的核心约束是“可以被清理”。合并之后，“这条记录能不能删”这类规则没有归属处，
+最终只能散落到调用方。
+
+### 不变量
+
+1. **只能追加**：聚合不提供 `Update`/`Delete`，仓储端口只有 `Save` 与 `List`。
+   记录写错时的正确做法是追加一条更正，而不是改写历史——一旦允许改写，
+   它就不能再当作合规证据。
+2. **构造即定稿**：`audit.NewSuccess/NewFailed`、`activity.New` 是唯一的业务创建入口，
+   ID 与发生时间在构造时确定；不存在“没有 ID 或没有发生时间”的记录。
+3. **富化只增不改**：`FromRequest`、`WithMetadata`、`OccurredAt` 返回自身以支持链式调用，
+   但不会覆盖已经定稿的 ID。
+4. **不含凭证**：写入侧只落会话 ID（`revoked_session_ids`）与请求维度，绝不写入任何令牌明文。
+   这条约束是对外契约，`QueryService` 的文档注释与集成测试各有一道防线。
+
+```go
+// 一条完整的审计记录：构造 + 请求维度 + 事件特有线索 + 真实发生时间
+log := audit.NewFailed(userID, email, "user.login_failed").
+    FromRequest(ip, userAgent).            // 顺带解析 device/browser/os
+    WithMetadata("reason", "invalid_credentials").
+    OccurredAt(evt.Timestamp)              // 异步重试不会把入库时间当成发生时间
+```
+
+**为什么请求维度是列而不是 metadata**：`audit_logs` 有 `ip/user_agent/device/browser/os`
+独立列，同一事实若再塞进 metadata 就会出现两处真相并且可能互相矛盾。活动表只有四列，
+请求维度只能落在 metadata 里，这是两张表结构差异的直接结果，不是疏漏。
+
+**为什么需要 `OccurredAt`**：审计写入由 worker 异步完成，任务重试会让“入库时间”晚于
+“事件发生时间”，安全轨迹的时间轴随之失真。领域事件自带 `Timestamp`，写入方显式传入即可纠正；
+传零值时保持构造时刻，不给调用方制造“抹掉时间”的机会。
+
+**写入语义是 at-least-once**：监听器返回成功后 worker 才 ack 任务，因此“记录已落库但 ack 失败”
+（worker 被杀、提交后连接中断）会让同一条事件再投递一次，产生**同 action、同发生时间、不同 ID**
+的重复行。审计侧刻意不做覆盖式去重——改写已有记录等价于篡改历史——但下游按条数统计失败登录、
+账号锁定时必须按 `(user_id, action, created_at)` 归并，否则一次事件会被数成两次。
+
+### 查询条件值对象
+
+两个上下文各有一个 `Query`，共享 `internal/domain/shared/pagination.go` 的归一化规则
+（默认 20、上限 100、时间区间方向校验、过滤项数量上限），但类型独立，避免互相引用：
+
+```go
+type Query struct {
+    UserID    string        // 自持端点由应用层强制填入，不接受客户端指定
+    Actions   []string      // 多值 OR，上限 20
+    Status    Status        // 仅审计侧有：SUCCESS / FAILED
+    TimeRange shared.TimeRange // 闭开区间 [From, To)，边界时刻只归属一个区间
+    Page      shared.Page
+}
+
+func (q Query) Normalize() (Query, error) // 校验与默认值集中在此
+```
+
+`Normalize` 把“越界”当成错误而不是静默 clamp：`limit=1000` 若被裁剪成 100 返回 200，
+调用方会把“少返回”误读成“总量就这么多”，据此算出的总页数不可信。
+
+### 仓储端口
+
+```go
+// internal/domain/audit/repository.go
+type Repository interface {
+    Save(ctx context.Context, log *AuditLog) error
+    List(ctx context.Context, q Query) ([]*AuditLog, int64, error) // 返回当页数据与全集总数
+}
+```
+
+`List` 的总数来自同一条 SQL 的 `COUNT(*) OVER()`：两次往返之间若有新记录写入，
+分页元信息与当页数据就会互相对不上。空结果集读不到窗口列，总数取 0。
+
+### 对外端点
+
+只开放自持范围（批次 6 RBAC 落地后才新增跨用户的 `/admin/audit-logs`）：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/auth/security-events` | 当前用户的登录、登录失败、账号锁定、会话驱逐、资料更新 |
+| GET | `/api/v1/auth/activity-logs` | 当前用户的注册、登录、登出、令牌刷新 |
+
+越权判断只发生在 `internal/app/auditlog` 一处：`QueryService` 用调用者身份**覆写**
+`q.UserID`，并在身份为空时显式返回 `ErrMissingActor`。“忘记传用户”曾经表现为恒空列表
+配 200，监控与日志里完全不显形，因此宁可报错也不返回一个看起来正常的空结果。
 
 ## 值对象设计
 

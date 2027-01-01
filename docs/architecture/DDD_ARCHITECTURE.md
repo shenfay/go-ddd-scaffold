@@ -85,11 +85,19 @@ graph TB
 **示例**：
 ```
 internal/domain/
-└── user/
-    ├── entity.go           # User 聚合根
-    ├── value_objects.go    # Email, Password 值对象
-    ├── events.go           # UserRegistered, UserLoggedIn 领域事件
-    └── repository.go       # UserRepository 接口定义
+├── user/
+│   ├── entity.go           # User 聚合根
+│   ├── value_objects.go    # Email, Password 值对象
+│   ├── events.go           # UserRegistered, UserLoggedIn 领域事件
+│   └── repository.go       # UserRepository 接口定义
+├── audit/                  # 审计日志上下文（append-only）
+│   ├── entity.go           # AuditLog 聚合根 + Status/Metadata，无 Update/Delete
+│   ├── query.go            # Query 条件值对象与 Normalize
+│   └── repository.go       # audit.Repository 端口（Save + List）
+├── activity/               # 活动日志上下文（append-only，端口同上）
+└── shared/
+    ├── errors.go           # 通用领域错误
+    └── pagination.go       # Page/TimeRange/Actions 归一规则（审计与活动共用）
 ```
 
 **代码示例**：
@@ -238,8 +246,8 @@ func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*AuthRespo
 internal/infra/
 ├── repository/
 │   ├── user.go           # UserRepository 实现
-│   ├── activity_log.go   # ActivityLogRepository 实现
-│   └── audit_log.go      # AuditLogRepository 实现
+│   ├── activity_log.go   # activity.Repository 实现（ActivityLogPO + mapper + COUNT(*) OVER()）
+│   └── audit_log.go      # audit.Repository 实现（同上，含按 Query 动态拼条件）
 ├── persistence/
 │   ├── db.go             # 数据库连接
 │   └── redis.go          # Redis 连接（api 与 worker 共用）
@@ -252,6 +260,10 @@ internal/infra/
 └── messaging/
     └── event_bus.go      # 事件总线实现
 ```
+
+> 仓储端口的唯一来源在领域层（`user.Repository`、`audit.Repository`、`activity.Repository`）；
+> `internal/infra/repository` 不再导出同名接口，否则“接口到底该改哪一处”会有两个真相。
+> 两个日志实现按 `*PO` + `ToDomain()`/`ToXPO()` 分层，GORM 类型不泄露进端口签名。
 
 **代码示例**：
 ```go
@@ -650,8 +662,14 @@ internal/
 │   │   ├── value_objects.go   # 值对象
 │   │   ├── events.go          # 领域事件（实现 DomainEvent 接口）
 │   │   └── repository.go      # 仓储接口
+│   ├── audit/                 # 审计日志上下文（append-only）
+│   │   ├── entity.go          # AuditLog 聚合根：只有构造器与富化方法
+│   │   ├── query.go           # Query + Normalize（分页/区间/过滤上限集中校验）
+│   │   └── repository.go      # audit.Repository 端口
+│   ├── activity/              # 活动日志上下文（结构同上，无 Status 列）
 │   └── shared/                # 共享领域
 │       ├── errors.go          # 通用领域错误
+│       ├── pagination.go      # Page/TimeRange/NormalizeActions 归一规则
 │       └── events/            # 事件基础设施
 │           ├── domain_event.go # DomainEvent 接口 + Bus 接口
 │           └── inprocess_bus.go # InProcessBus 实现
@@ -661,13 +679,16 @@ internal/
 │   │   ├── service.go         # 应用服务
 │   │   ├── dto.go             # DTO
 │   │   └── mapper.go          # 映射器
+│   ├── auditlog/              # 日志查询用例（只读，写路径在 listener）
+│   │   ├── service.go         # QueryService：强制调用者身份 + 条件归一
+│   │   ├── dto.go             # 分页与对外视图
+│   │   └── mapper.go          # 领域实体 → 响应
 │   └── user/                  # 用户用例
 │       └── service.go
 │
 ├── infra/                     # 基础设施层
-│   ├── repository/            # 仓储实现
-│   ├── persistence/           # 数据库连接
-│   ├── redis/                 # Redis 客户端
+│   ├── repository/            # 仓储实现（含日志表的 PO/mapper）
+│   ├── persistence/           # 数据库与 Redis 连接
 │   └── messaging/             # 消息队列
 │       ├── event_bus.go       # TaskPublisher（简化的 Asynq 发布器）
 │       └── bridge.go          # DomainToIntegrationBridge 桥接器
@@ -678,12 +699,11 @@ internal/
 │
 └── transport/                 # 传输层
     ├── http/
-    │   ├── handlers/          # HTTP Handler
+    │   ├── handlers/          # HTTP Handler（含 audit_log.go 查询端点）
     │   ├── middleware/        # 中间件
     │   └── response/          # 响应工具
     └── worker/                # 异步任务（Worker 进程）
-        ├── server.go          # Asynq 服务器封装
-        └── handlers/          # Worker 任务处理器
+        └── server.go          # Asynq 服务器封装
 ```
 
 ## 📚 延伸阅读

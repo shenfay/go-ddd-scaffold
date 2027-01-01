@@ -386,6 +386,50 @@ APP_RATE_LIMIT_LOGIN_RATE=5
 APP_RATE_LIMIT_LOGIN_BURST=10
 ```
 
+### 安全事件 / 活动日志列表为空
+
+`GET /api/v1/auth/security-events`、`GET /api/v1/auth/activity-logs` 返回空数组时，
+**先确认登录态与参数，再怀疑事件没写入**——写入侧（worker）与读取侧（api）分属两个进程，
+顺序搞反会白查半天。
+
+```bash
+# 1. 状态码是什么：401 是没带上有效令牌，400 是参数越界，200 + items:[] 才是“确实没记录”
+curl -si -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:8080/api/v1/auth/security-events?limit=20" | head -1
+
+# 2. 越界参数会显式 400，不再静默截断（limit>100、from>to、status 非枚举值都走这一条）
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:8080/api/v1/auth/security-events?limit=1000"
+```
+
+```sql
+-- 3. 库里到底有没有：有记录但接口空，说明调用者身份与 user_id 对不上
+SELECT user_id, action, status, created_at FROM audit_logs
+ORDER BY created_at DESC LIMIT 10;
+```
+
+**定位要点**：
+
+- **接口 401**：`users/me` 也一起 401 才是令牌问题；只有日志端点 401，检查路由是否漏挂
+  `JWTAuthMiddleware`（端点身份只从鉴权中间件写入的 `user_id` 取，不接受查询参数）。
+- **应用层直接拒绝**：日志里出现 `log query rejected: missing actor`，说明装配链路断了
+  （中间件没写入 user_id）。应用层刻意不返回“看起来正常”的空结果：早期版本以空 `user_id`
+  查询，于是接口恒返回 200 + 空列表，缺陷在监控与日志里完全不显形。
+- **库里没记录**：审计/活动写入在 **worker** 进程完成（`api → 桥接器 → Asynq → worker`），
+  worker 没起来或没消费就会一条都没有：
+
+```bash
+docker compose logs --tail=50 worker | grep -E "Asynq|event"   # worker 是否在跑
+# 队列积压 → 消费者没上线（登录失败/锁定/驱逐走 critical，其余走 default）
+redis-cli LLEN "asynq:{critical}"
+redis-cli LLEN "asynq:{default}"
+```
+
+- **有登录失败但没有锁定记录**：还没达到 `auth.max_failed_attempts`，属正常；
+  达到阈值后才会多出一条 `user.account_locked`。
+- **时间过滤查不到**：`from`/`to` 只接受 RFC3339，区间为 `[from, to)`；
+  `from=2026-06-01`（只给日期）会被判为非法参数而不是“当天零点”。
+
 ## 监控问题
 
 ### Prometheus 无法采集指标

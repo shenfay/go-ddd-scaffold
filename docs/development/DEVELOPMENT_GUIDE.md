@@ -373,6 +373,20 @@ make db-status
 | `POST /api/v1/auth/logout-all` | 全端下线 | 账号疑似被盗时的自助止血入口 |
 | `GET /api/v1/auth/devices` | 列出在线设备 | 返回 `session_id`（非凭证）+ `is_current` |
 | `DELETE /api/v1/auth/devices/{id}` | 撤销指定设备 | 路径参数是 `session_id`；撤销他人会话按 404 处理 |
+| `GET /api/v1/auth/security-events` | 查**我自己**的安全事件 | 登录/登录失败/账号锁定/会话驱逐/资料更新，只读追加 |
+| `GET /api/v1/auth/activity-logs` | 查**我自己**的操作轨迹 | 注册/登录/登出/令牌刷新，按 `created_at DESC` |
+
+两个查询端点的共同契约（做「登录设备与活动」面板前先读一遍）：
+
+- **只能查自己**：主体身份取自访问令牌的 `user_id`，请求里的 `user_id` 参数会被覆盖，不是过滤条件。
+  跨用户的管理员查询属于 RBAC 能力，本模板尚未开放。
+- **分页**：`limit` 默认 20、最大 100，超出上限返回 400 而不是静默截断——静默 clamp 会让分页组件算出错误的总页数。
+  `total` 是过滤条件下的全集条数（不是本页条数），与 `limit`/`offset` 一起足够前端算页数。
+- **过滤**：`status=SUCCESS|FAILED`（仅 security-events，传给 activity-logs 会直接 400 而不是被忽略）、
+  `action` 可重复传（最多 20 个）、
+  `from`/`to` 只接受 RFC3339 且区间为 `[from, to)`——`from > to` 直接 400。
+- **排序固定**：不接受客户端排序参数，任意列名进 `ORDER BY` 会让索引失效并打开注入面。
+- **不含凭证**：响应与 `metadata` 里不会出现 access/refresh token 明文，集成测试有回归断言。
 
 ### 撤销多久生效
 

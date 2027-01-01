@@ -3,8 +3,9 @@ package user
 import (
 	"time"
 
-	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
 
 // 账户锁定策略的领域默认值：聚合自身必须在没有外部配置时也能守住安全底线，
@@ -29,6 +30,7 @@ type User struct {
 	LockedUntil    *time.Time `json:"locked_until,omitempty"`  // 失败次数过多导致的临时锁定截止时间
 	FailedAttempts int        `json:"failed_attempts"`         // 连续登录失败次数
 	LastLoginAt    *time.Time `json:"last_login_at,omitempty"` // 最后登录时间
+	Role           Role       `json:"role"`                    // 授权角色，新建用户恒为 RoleUser
 	CreatedAt      time.Time  `json:"created_at"`              // 创建时间
 	UpdatedAt      time.Time  `json:"updated_at"`              // 更新时间
 }
@@ -54,10 +56,17 @@ func NewUser(email, password string) (*User, error) {
 		EmailVerified:  false,
 		Locked:         false,
 		FailedAttempts: 0,
+		Role:           RoleUser,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}, nil
 }
+
+// DefaultRole 未携带 role 列的历史行应取的角色。
+//
+// 仓储从数据库重建聚合时需要一个回退值，导出到领域层是为了让
+// "默认最小权限" 这条规则只有一个定义处，不会在 infra 与测试里各写一份字面量。
+func DefaultRole() Role { return RoleUser }
 
 // VerifyPassword 验证密码是否匹配
 func (u *User) VerifyPassword(password string) bool {
@@ -159,4 +168,25 @@ func (u *User) UpdateEmail(newEmail string) error {
 	u.EmailVerified = false
 	u.UpdatedAt = utils.Now()
 	return nil
+}
+
+// GrantRole 变更授权角色。
+//
+// 返回 changed 而不是只返回 error，是为了让应用层能区分"真的改了"与"改成同一个值"：
+// 同值变更若也发事件，审计表会被幂等重试灌满假的角色变更，
+// 而"谁在什么时候把谁提成了管理员"这条轨迹只在真变更时才有取证价值。
+// 非法角色直接拒绝，不留"未知角色按普通用户处理"的降级路径。
+func (u *User) GrantRole(role Role) (changed bool, err error) {
+	if !role.Valid() {
+		return false, InvalidRoleError()
+	}
+
+	if u.Role == role {
+		return false, nil
+	}
+
+	u.Role = role
+	u.UpdatedAt = utils.Now()
+
+	return true, nil
 }

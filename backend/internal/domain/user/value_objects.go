@@ -20,10 +20,19 @@ const (
 	MaxEmailLength = 255
 )
 
-// ValidateEmail 校验邮箱格式，返回规范化（去空格、域名小写）后的邮箱。
+// ValidateEmail 校验邮箱格式，返回规范化（去空白、整体小写）后的邮箱。
 //
 // 校验放在领域层是为了保证无论从 HTTP handler、CLI 还是测试用例进入，
 // 规则都不可绕过（接入层的 binding 校验只是第一道闸）。
+//
+// 大小写处理是对 RFC 5321 的一次有意偏离：该规范只把域名部分定为大小写无关，
+// 本地部分严格来说可以区分大小写。但现实是主流邮件服务商（Google / Microsoft /
+// Yahoo 等）都把完整地址当作不区分大小写处理，严格区分只会造成两类损害：
+//   - 可用性：用 New@x.com 注册后改输 new@x.com 就登不进去，而对用户来说那是同一个邮箱；
+//   - 安全：同一 mailbox 能在本系统占两个账号，提权、试用额度、封禁与审计主体全部对不上。
+//
+// 存量大写本地部分的账号由迁移 009 归一；真出现大小写变体共存的脏数据，
+// 那行会被迁移跳过并保留原值，需人工合并（否则撞上 unique 索引会让迁移整体失败）。
 func ValidateEmail(email string) (string, error) {
 	trimmed := strings.TrimSpace(email)
 	if trimmed == "" {
@@ -37,14 +46,11 @@ func ValidateEmail(email string) (string, error) {
 	if err != nil {
 		return "", validationErr.NewValidationError("EMAIL_INVALID", "Email format is invalid")
 	}
-
-	// 本地部分保留大小写，域名部分按 RFC 5321 视为大小写无关
-	at := strings.LastIndex(addr.Address, "@")
-	if at < 0 {
+	if !strings.Contains(addr.Address, "@") {
 		return "", validationErr.NewValidationError("EMAIL_INVALID", "Email format is invalid")
 	}
 
-	return addr.Address[:at] + "@" + strings.ToLower(addr.Address[at+1:]), nil
+	return strings.ToLower(addr.Address), nil
 }
 
 // ValidatePassword 校验密码长度策略。

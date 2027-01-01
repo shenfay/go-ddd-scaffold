@@ -50,6 +50,8 @@ const (
 	// EventUserDeviceSessionsEvicted 并发会话超限、旧设备被强制下线
 	EventUserDeviceSessionsEvicted EventName = "user.device_sessions_evicted"
 	EventUserProfileUpdated        EventName = "user.profile_updated"
+	// EventUserRoleChanged 授权角色变更，横向移动链路上的关键一步
+	EventUserRoleChanged EventName = "user.role_changed"
 )
 
 // Asynq 任务类型

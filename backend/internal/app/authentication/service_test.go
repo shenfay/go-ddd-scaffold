@@ -38,7 +38,16 @@ func (r *fakeUserRepo) Create(_ context.Context, u *user.User) error {
 	return nil
 }
 
-func (r *fakeUserRepo) Save(ctx context.Context, u *user.User) error { return r.Create(ctx, u) }
+// UpdateRole 认证流程本身不提权，这里只为满足仓储契约；
+// 保留真实语义（找不到就 ErrNotFound）以免将来有测试误用假成功。
+func (r *fakeUserRepo) UpdateRole(_ context.Context, userID string, role user.Role) error {
+	u, ok := r.users[userID]
+	if !ok {
+		return userErr.ErrNotFound
+	}
+	u.Role = role
+	return nil
+}
 
 func (r *fakeUserRepo) FindByID(_ context.Context, id string) (*user.User, error) {
 	u, ok := r.users[id]
@@ -57,13 +66,29 @@ func (r *fakeUserRepo) FindByEmail(_ context.Context, email string) (*user.User,
 	return nil, userErr.ErrNotFound
 }
 
-func (r *fakeUserRepo) ExistsByEmail(_ context.Context, email string) bool {
+func (r *fakeUserRepo) ExistsByEmail(_ context.Context, email string) (bool, error) {
 	for _, u := range r.users {
 		if u.Email == email {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// List 本包不验证管理员检索，返回空页即可（真实实现由 app/user 的测试覆盖）
+func (r *fakeUserRepo) List(_ context.Context, _ user.UserQuery) ([]*user.User, int64, error) {
+	return nil, 0, nil
+}
+
+// CountByRole 按内存里的角色分布计数，供"最后一个管理员"类断言复用
+func (r *fakeUserRepo) CountByRole(_ context.Context, role user.Role) (int64, error) {
+	var count int64
+	for _, u := range r.users {
+		if u.Role == role {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (r *fakeUserRepo) Update(_ context.Context, u *user.User) error {
@@ -88,6 +113,20 @@ func (b *fakeBus) names() []string {
 	out := make([]string, 0, len(b.published))
 	for _, evt := range b.published {
 		out = append(out, evt.EventName())
+	}
+	return out
+}
+
+// loginFailedEvents 取出总线上已发布的登录失败事件。
+//
+// 只看事件名无法回答“这到底是哪一类失败”，而本批要修的正是 reason 的分流，
+// 因此断言必须落在载荷字段上。
+func loginFailedEvents(bus *fakeBus) []*user.LoginFailed {
+	var out []*user.LoginFailed
+	for _, evt := range bus.published {
+		if failed, ok := evt.(*user.LoginFailed); ok {
+			out = append(out, failed)
+		}
 	}
 	return out
 }
@@ -305,12 +344,12 @@ func TestRegisterIssuesDeviceSession(t *testing.T) {
 	assert.NotEmpty(t, resp.AccessToken)
 	assert.NotEmpty(t, resp.RefreshToken)
 
-	// 域名按 RFC 5321 视为大小写无关而小写化，本地部分保留原样；
-	// 不做这层规范化，“Foo@X.com” 就能绕过大小写不同的唯一索引
-	assert.Equal(t, "Alice@example.com", resp.User.Email)
+	// 邮箱整体小写归一（对 RFC 5321 的有意偏离，见 ValidateEmail）；
+	// 不做这层归一，同一个 mailbox 能注册两个账号，审计主体与封禁全对不上
+	assert.Equal(t, "alice@example.com", resp.User.Email)
 	stored, err := repo.FindByID(context.Background(), resp.User.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "Alice@example.com", stored.Email)
+	assert.Equal(t, "alice@example.com", stored.Email)
 
 	assert.Equal(t, 1, tokens.activeCount(resp.User.ID))
 	assert.Contains(t, bus.names(), (&user.UserRegistered{}).EventName())
@@ -364,25 +403,45 @@ func TestLoginIssuesSessionWithDeviceInfo(t *testing.T) {
 }
 
 // TestLoginUnknownEmailAndWrongPasswordShareError 两类失败对外同一错误，避免账号枚举
+//
+// 对外一致不等于对内一致：审计侧靠 reason 区分两种失败，
+// 否则“有人拿不存在的邮箱在爆破”与“有人忘密码”在取证时长得一模一样。
 func TestLoginUnknownEmailAndWrongPasswordShareError(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, bus := newTestService(t, LockoutPolicy{MaxFailedAttempts: 5, LockoutDuration: 15 * time.Minute})
 
 	mustRegistered(t, svc, "exists@example.com", "Password123!")
 
-	// 未知邮箱不发领域事件：事件要写审计表，而 audit_logs.user_id 不允许为空
-	_, err := svc.Login(ctx, LoginCommand{Email: "nobody@example.com", Password: "Password123!"})
+	// 未知邮箱同样要进审计链路：audit_logs.user_id 虽然是 NOT NULL 但没有外键
+	// （审计记录必须独立于用户存在），空串在这里表达“一次未命中的尝试”，
+	// 回溯线索由 email 与 ip 提供
+	_, err := svc.Login(ctx, LoginCommand{
+		Email:    "nobody@example.com",
+		Password: "Password123!",
+		IP:       "203.0.113.9",
+	})
 	assert.ErrorIs(t, err, authErr.ErrInvalidCredentials)
-	assert.NotContains(t, bus.names(), (&user.LoginFailed{}).EventName())
 
-	// 存在的账号密码错才进审计链路
+	attempts := loginFailedEvents(bus)
+	require.Len(t, attempts, 1, "未知邮箱的登录失败也要发事件")
+	assert.Empty(t, attempts[0].UserID, "账号不存在时不能伪造 user_id")
+	assert.Equal(t, "nobody@example.com", attempts[0].Email)
+	assert.Equal(t, user.LoginFailedReasonUnknownEmail, attempts[0].Reason)
+
+	// 存在的账号密码错：reason 必须与未知邮箱区分，且带上真实用户身份
 	_, err = svc.Login(ctx, LoginCommand{Email: "exists@example.com", Password: "WrongPassword1!"})
 	assert.ErrorIs(t, err, authErr.ErrInvalidCredentials)
 
+	attempts = loginFailedEvents(bus)
+	require.Len(t, attempts, 2)
+	assert.Equal(t, user.LoginFailedReasonInvalidCredentials, attempts[1].Reason)
+	assert.NotEmpty(t, attempts[1].UserID, "命中的账号要留下可关联的用户身份")
+
+	// 邮箱格式非法不进审计链路：那只是请求形式错误，记进去会把爆破信号稀释在噪声里
 	_, err = svc.Login(ctx, LoginCommand{Email: "  ", Password: "Password123!"})
 	assert.ErrorIs(t, err, authErr.ErrInvalidCredentials)
 
-	assert.Contains(t, bus.names(), (&user.LoginFailed{}).EventName())
+	assert.Len(t, loginFailedEvents(bus), 2, "格式非法不应产生审计事件")
 }
 
 // TestLoginPersistsFailedAttempts 失败计数必须落库，否则锁定与风控形同虚设

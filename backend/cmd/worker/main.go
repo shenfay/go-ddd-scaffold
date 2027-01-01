@@ -54,6 +54,8 @@ func buildEventBindings(
 			auditLogListener.HandleDeviceSessionsEvicted},
 		{constants.EventUserProfileUpdated, func() events.DomainEvent { return &user.UserProfileUpdated{} },
 			auditLogListener.HandleUserProfileUpdated},
+		{constants.EventUserRoleChanged, func() events.DomainEvent { return &user.UserRoleChanged{} },
+			auditLogListener.HandleUserRoleChanged},
 	}
 }
 
@@ -107,7 +109,7 @@ func main() {
 	logger.Info("Redis connection established")
 
 	// 初始化数据库
-	db, err := gorm.Open(postgres.Open(cfg.Database.DSN()), &gorm.Config{})
+	db, err := gorm.Open(postgres.Open(cfg.Database.DSN()), repository.NewGORMConfig(nil))
 	if err != nil {
 		logger.Error("Failed to connect to database: ", err)
 		log.Fatalf("Failed to connect to database: %v", err)

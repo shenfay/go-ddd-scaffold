@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -13,6 +14,24 @@ import (
 
 // validSecret 满足 MinSecretLength 且不含占位特征的测试密钥
 const validSecret = "unit-test-key-0123456789abcdef0123456789abcdef"
+
+// clearEnv 在用例期间清掉这些环境变量，结束后原样恢复。
+//
+// 配置加载同时读文件与环境变量，而环境变量是从进程继承来的：一个带着
+// APP_DATABASE_NAME 的开发 shell（或 CI 注入的部署变量）就能让“默认值”断言红掉，
+// 而红的原因与被测代码毫无关系。测默认值的用例必须自己保证环境干净。
+func clearEnv(t *testing.T, keys ...string) {
+	t.Helper()
+
+	for _, key := range keys {
+		prev, existed := os.LookupEnv(key)
+		require.NoError(t, os.Unsetenv(key))
+		if existed {
+			value := prev
+			t.Cleanup(func() { _ = os.Setenv(key, value) })
+		}
+	}
+}
 
 // chdirToBackend 切换到 backend 目录，使相对路径 configs/*.yaml 可解析
 func chdirToBackend(t *testing.T) {
@@ -74,6 +93,15 @@ func TestLoadWithEnvOverrides(t *testing.T) {
 
 func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
 	chdirToBackend(t)
+	// 下面每一条断言都在测“内置默认”，所以先把可能覆写它们的变量清掉
+	clearEnv(t,
+		"APP_SERVER_PORT",
+		"APP_DATABASE_NAME",
+		"APP_JWT_ACCESS_EXPIRE",
+		"APP_AUTH_ENFORCE_SESSION_ALIVE",
+		"APP_AUTH_MAX_FAILED_ATTEMPTS",
+		"APP_AUTH_LOCKOUT_DURATION",
+	)
 	t.Setenv("APP_JWT_SECRET", validSecret)
 
 	cfg, err := LoadWithEnv("nonexistent-env")
@@ -94,6 +122,7 @@ func TestLoadWithEnvDefaultsWhenFileMissing(t *testing.T) {
 // 本应只拿到内置默认值，实际却拿到了前一份配置，误导排查也误导测试。
 func TestLoadIsRepeatable(t *testing.T) {
 	chdirToBackend(t)
+	clearEnv(t, "APP_LOGGER_LEVEL")
 	t.Setenv("APP_JWT_SECRET", validSecret)
 
 	_, err := LoadWithEnv("development")

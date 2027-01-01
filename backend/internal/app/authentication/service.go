@@ -91,7 +91,12 @@ func (s *Service) Register(ctx context.Context, cmd RegisterCommand) (*ServiceAu
 	}
 
 	// 2. 检查邮箱是否已存在
-	if s.userRepo.ExistsByEmail(ctx, normalizedEmail) {
+	// 查重的读取失败不能当成"未被占用"：那样只会把本应 409 的请求推去撞唯一索引变成 500
+	exists, err := s.userRepo.ExistsByEmail(ctx, normalizedEmail)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
 		return nil, userErr.ErrEmailAlreadyExists
 	}
 
@@ -150,7 +155,7 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 	if err != nil {
 		// 登录入口不向客户端区分“格式错”与“账号不存在”
 		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", "invalid_email")
+			s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidEmail)
 		}
 		return nil, authErr.ErrInvalidCredentials
 	}
@@ -164,15 +169,22 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 				appErrors.ErrCodeSystemInternal, "Internal server error", http.StatusInternalServerError)
 		}
 		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", "unknown_email")
+			s.metrics.IncAuthFailure("password", user.LoginFailedReasonUnknownEmail)
 		}
+		// 邮箱不存在也要留审计痕迹。对外仍返回统一的凭证错误（不泄露账号存在性），
+		// 但对不存在账号的定向爆破是攻击面探测的第一手证据：只进 metric 的话，
+		// 运维只能看到一串计数，事后无法回溯是哪个 IP 在枚举哪些邮箱。
+		// UserID 刻意留空：这条记录描述的是一次未命中的尝试，不该伪造一个用户身份。
+		appevent.TryPublish(ctx, s.eventBus,
+			user.NewLoginFailedEvent("", email, cmd.IP, user.LoginFailedReasonUnknownEmail))
+
 		return nil, authErr.ErrInvalidCredentials
 	}
 
 	// 2. 检查账户是否被锁定（管理员强制锁定或临时锁定未到期）
 	if u.IsLocked() {
 		if s.metrics != nil {
-			s.metrics.IncAuthFailure("password", "account_locked")
+			s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
 		}
 		appevent.TryPublish(ctx, s.eventBus,
 			user.NewLoginFailedEvent(u.ID, u.Email, cmd.IP, user.LoginFailedReasonAccountLocked))
@@ -197,9 +209,9 @@ func (s *Service) Login(ctx context.Context, cmd LoginCommand) (*ServiceAuthResp
 		// 记录认证失败指标
 		if s.metrics != nil {
 			if justLocked {
-				s.metrics.IncAuthFailure("password", "account_locked")
+				s.metrics.IncAuthFailure("password", user.LoginFailedReasonAccountLocked)
 			} else {
-				s.metrics.IncAuthFailure("password", "invalid_credentials")
+				s.metrics.IncAuthFailure("password", user.LoginFailedReasonInvalidCredentials)
 			}
 		}
 

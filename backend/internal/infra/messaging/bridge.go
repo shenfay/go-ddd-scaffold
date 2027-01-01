@@ -30,6 +30,8 @@ func NewBridge(client *asynq.Client) *DomainToIntegrationBridge {
 			// 会话被挤占属于安全信号，与登录失败/锁定同级走高优先队列（5 次重试）
 			constants.EventUserDeviceSessionsEvicted: constants.QueueCritical,
 			constants.EventUserProfileUpdated:        constants.QueueDefault,
+			// 提权/降权漏一条就是审计断链，与登录失败同优先级走 critical（5 次重试）
+			constants.EventUserRoleChanged: constants.QueueCritical,
 		},
 	}
 }

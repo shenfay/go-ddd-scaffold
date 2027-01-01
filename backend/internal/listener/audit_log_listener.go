@@ -95,3 +95,23 @@ func (l *AuditLogListener) HandleUserProfileUpdated(ctx context.Context, evt eve
 	return l.repo.Save(ctx, audit.NewSuccess(e.UserID, e.Email, e.EventName()).
 		OccurredAt(e.Timestamp))
 }
+
+// HandleUserRoleChanged 处理授权角色变更事件
+//
+// 记录主体是被变更的用户（因此本人可在自持安全事件里看到自己被提权），
+// 而执行者只能从 metadata.actor_id 回溯：audit_logs 只有一个 user_id 列，
+// 把执行者塞进该行会把"谁的权限变了"这条主线搞错。
+// 状态固定为 SUCCESS：应用层只在实体已改完并落库后才发事件，
+// 失败的尝试根本不会进入这条链路。
+func (l *AuditLogListener) HandleUserRoleChanged(ctx context.Context, evt events.DomainEvent) error {
+	e, err := asEvent[*user.UserRoleChanged](evt)
+	if err != nil {
+		return err
+	}
+
+	return l.repo.Save(ctx, audit.NewSuccess(e.UserID, e.Email, e.EventName()).
+		OccurredAt(e.Timestamp).
+		WithMetadata("actor_id", e.ActorID).
+		WithMetadata("from", e.From).
+		WithMetadata("to", e.To))
+}

@@ -8,10 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestValidateEmail 邮箱规范化规则：去首尾空格、域名小写、本地部分保留大小写。
+// TestValidateEmail 邮箱规范化规则：去首尾空格、整体小写。
 //
-// 域名大小写无关（RFC 5321），本地部分有关，因此不能整体 ToLower；
-// 不规范化就会让 "Foo@X.com" 与 "foo@x.com" 落到两条不同记录上，绕过唯一索引。
+// 整体小写是对 RFC 5321 的有意偏离：规范只把域名定为大小写无关，本地部分
+// 严格来说可以区分。但主流邮件服务商都把完整地址当作不区分大小写，严格区分
+// 会让 "Alice@x.com" 与 "alice@x.com" 落到两条记录上——同一个 mailbox 占两个
+// 账号，提权、试用额度、封禁与审计主体全部对不上。详见 ValidateEmail 注释。
 func TestValidateEmail(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -19,8 +21,9 @@ func TestValidateEmail(t *testing.T) {
 		want  string
 	}{
 		{"原样通过", "alice@example.com", "alice@example.com"},
-		{"去空格", "  bob@Example.COM  ", "bob@example.com"},
-		{"本地部分保留大小写", "Alice@Example.com", "Alice@example.com"},
+		{"去空格 + 域名小写", "  bob@Example.COM  ", "bob@example.com"},
+		{"本地部分也小写", "Alice@Example.com", "alice@example.com"},
+		{"全大写", "ROOT@EXAMPLE.COM", "root@example.com"},
 		{"子域名", "a@b.c.d.example.co.uk", "a@b.c.d.example.co.uk"},
 	}
 
@@ -30,6 +33,21 @@ func TestValidateEmail(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
 		})
+	}
+}
+
+// TestValidateEmailCollapsesCaseVariants 大小写变体必须归一到同一个值。
+//
+// 这条单独锁定“唯一索引能真正拦住重复注册”：上一用例只断言单个输入的返回值，
+// 拼不出两个不同输入落到同一结果这个安全属性；一旦有人把 ToLower 改回
+// 只小写域名，账号混淆面就会重新打开而无人报错。
+func TestValidateEmailCollapsesCaseVariants(t *testing.T) {
+	variants := []string{"Alice@Example.com", "alice@example.com", "ALICE@EXAMPLE.COM", " alice@Example.COM "}
+
+	for _, v := range variants {
+		got, err := ValidateEmail(v)
+		require.NoError(t, err)
+		assert.Equal(t, "alice@example.com", got, "大小写变体 %q 未归一", v)
 	}
 }
 
@@ -80,7 +98,7 @@ func TestNewUserNormalizesEmail(t *testing.T) {
 	u, err := NewUser("  Alice@Example.COM ", "Password123!")
 	require.NoError(t, err)
 
-	assert.Equal(t, "Alice@example.com", u.Email)
+	assert.Equal(t, "alice@example.com", u.Email)
 	assert.False(t, u.EmailVerified)
 	assert.False(t, u.IsLocked())
 	assert.NotEqual(t, "Password123!", u.Password)

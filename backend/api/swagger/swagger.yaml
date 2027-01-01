@@ -1,5 +1,71 @@
 basePath: /api/v1
 definitions:
+  github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.ActivityLogResponse:
+    properties:
+      action:
+        type: string
+      created_at:
+        type: string
+      id:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.ActivityPage:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.ActivityLogResponse'
+        type: array
+      limit:
+        type: integer
+      offset:
+        type: integer
+      total:
+        type: integer
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.AuditLogResponse:
+    properties:
+      action:
+        type: string
+      browser:
+        type: string
+      created_at:
+        type: string
+      device:
+        type: string
+      email:
+        type: string
+      id:
+        type: string
+      ip:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      os:
+        type: string
+      status:
+        type: string
+      user_agent:
+        type: string
+      user_id:
+        type: string
+    type: object
+  github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.SecurityEventPage:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.AuditLogResponse'
+        type: array
+      limit:
+        type: integer
+      offset:
+        type: integer
+      total:
+        type: integer
+    type: object
   github_com_shenfay_go-ddd-scaffold_internal_app_authentication.AuthResponse:
     properties:
       access_token:
@@ -141,6 +207,58 @@ info:
   title: Go DDD Scaffold API
   version: "1.0"
 paths:
+  /auth/activity-logs:
+    get:
+      description: 分页返回当前登录用户的活动记录（注册、登录、登出、令牌刷新），按时间倒序
+      parameters:
+      - description: 每页条数，默认 20，最大 100
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量，默认 0
+        in: query
+        name: offset
+        type: integer
+      - collectionFormat: multi
+        description: 按动作类型过滤，可重复传递
+        in: query
+        items:
+          type: string
+        name: action
+        type: array
+      - description: 起始时间（RFC3339，含该时刻）
+        in: query
+        name: from
+        type: string
+      - description: 截止时间（RFC3339，不含该时刻）
+        in: query
+        name: to
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 查询成功
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.ActivityPage'
+              type: object
+        "400":
+          description: 查询参数非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List my recent activity
+      tags:
+      - Audit
   /auth/devices:
     get:
       produces:
@@ -363,6 +481,65 @@ paths:
       summary: Register a new user account
       tags:
       - Authentication
+  /auth/security-events:
+    get:
+      description: 分页返回当前登录用户的审计记录：登录、登录失败、账号锁定、会话驱逐、资料更新
+      parameters:
+      - description: 每页条数，默认 20，最大 100
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量，默认 0
+        in: query
+        name: offset
+        type: integer
+      - description: 按结果状态过滤
+        enum:
+        - SUCCESS
+        - FAILED
+        in: query
+        name: status
+        type: string
+      - collectionFormat: multi
+        description: 按事件类型过滤，可重复传递
+        in: query
+        items:
+          type: string
+        name: action
+        type: array
+      - description: 起始时间（RFC3339，含该时刻）
+        in: query
+        name: from
+        type: string
+      - description: 截止时间（RFC3339，不含该时刻）
+        in: query
+        name: to
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: 查询成功
+          schema:
+            allOf:
+            - $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_app_auditlog.SecurityEventPage'
+              type: object
+        "400":
+          description: 查询参数非法
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+        "401":
+          description: 未认证
+          schema:
+            $ref: '#/definitions/github_com_shenfay_go-ddd-scaffold_internal_transport_http_middleware.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List my security events
+      tags:
+      - Audit
   /users:
     post:
       consumes:

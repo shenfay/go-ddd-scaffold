@@ -17,6 +17,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/shenfay/go-ddd-scaffold/internal/app/auditlog"
 	"github.com/shenfay/go-ddd-scaffold/internal/app/authentication"
 	"github.com/shenfay/go-ddd-scaffold/internal/domain/shared/events"
 	"github.com/shenfay/go-ddd-scaffold/internal/infra/auth"
@@ -145,6 +146,15 @@ func main() {
 	// 9. 创建认证 Handler
 	authHandler := handlers.NewAuthHandler(authService)
 
+	// 9.1 审计与活动日志查询：写入在 worker 侧的 listener 完成，api 进程只读。
+	// 仓储构造与 cmd/worker 有 3–4 行重复，属批次 8 bootstrap 抽取范围；
+	// 目前只有一个调用方，提前抽象只会把装配约定猜错。
+	auditQuery := auditlog.NewQueryService(
+		repository.NewAuditLogRepository(db),
+		repository.NewActivityLogRepository(db),
+	)
+	auditHandler := handlers.NewAuditLogHandler(auditQuery)
+
 	// 10. 设置 Gin 模式
 	gin.SetMode(ginMode(cfg.Server.Mode))
 
@@ -166,6 +176,7 @@ func main() {
 	// 14. 创建并配置路由器
 	apiRouter := transhttp.NewRouter(engine, transhttp.RouterDeps{
 		AuthHandler:  authHandler,
+		AuditHandler: auditHandler,
 		TokenService: tokenService,
 		RateLimits:   limiters.routerLimits(),
 	})

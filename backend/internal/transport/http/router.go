@@ -41,6 +41,7 @@ func (r *RateLimits) RegisterGuard() gin.HandlerFunc {
 // RouterDeps 路由装配依赖
 type RouterDeps struct {
 	AuthHandler  *handlers.AuthHandler
+	AuditHandler *handlers.AuditLogHandler
 	TokenService authentication.TokenService
 	RateLimits   *RateLimits
 }
@@ -49,6 +50,7 @@ type RouterDeps struct {
 type Router struct {
 	engine       *gin.Engine
 	authHandler  *handlers.AuthHandler
+	auditHandler *handlers.AuditLogHandler
 	tokenService authentication.TokenService
 	rateLimits   *RateLimits
 }
@@ -58,6 +60,7 @@ func NewRouter(engine *gin.Engine, deps RouterDeps) *Router {
 	return &Router{
 		engine:       engine,
 		authHandler:  deps.AuthHandler,
+		auditHandler: deps.AuditHandler,
 		tokenService: deps.TokenService,
 		rateLimits:   deps.RateLimits,
 	}
@@ -80,18 +83,27 @@ func (r *Router) Setup() {
 	{
 		r.setupAuthRoutes(v1)
 		r.setupUserRoutes(v1)
+		r.setupAuditRoutes(v1)
 	}
 
 	// 注册 Swagger UI 路由（仅调试模式生效）
 	middleware.RegisterSwagger(r.engine, middleware.DefaultSwaggerConfig())
 }
 
+// jwtAuth 构造访问令牌校验中间件。
+//
+// 三组受保护路由共用同一个构造函数：校验策略（签名、issuer、会话存活强校验）
+// 一旦需要在多处分别构造，很容易只改一处而让某条路由悄悄退回弱校验。
+func (r *Router) jwtAuth() gin.HandlerFunc {
+	return middleware.JWTAuthMiddleware(middleware.JWTAuthConfig{
+		TokenService: r.tokenService,
+	})
+}
+
 // setupAuthRoutes 配置认证相关路由
 func (r *Router) setupAuthRoutes(v1 *gin.RouterGroup) {
 	auth := v1.Group("/auth")
-	authMiddleware := middleware.JWTAuthMiddleware(middleware.JWTAuthConfig{
-		TokenService: r.tokenService,
-	})
+	authMiddleware := r.jwtAuth()
 	{
 		// 公开路由：按端点风险等级分桶限流
 		auth.POST("/register", r.rateLimits.RegisterGuard(), r.authHandler.Register)
@@ -108,12 +120,25 @@ func (r *Router) setupAuthRoutes(v1 *gin.RouterGroup) {
 	}
 }
 
+// setupAuditRoutes 配置审计与活动日志查询路由
+//
+// 只开放自持查询（当前登录者自己的记录），身份由 JWT 中间件提供，路径上不给 userId 参数：
+// 审计记录含登录失败与账号锁定，一旦能指定他人 ID，等于把账号安全态势开放越权读取。
+// 跨用户的管理员检索待批次 6 的 RBAC 落地后新增路由与角色中间件，查询层已支持
+// UserID 可选的通用条件，无需改动。
+func (r *Router) setupAuditRoutes(v1 *gin.RouterGroup) {
+	auth := v1.Group("/auth")
+	authMiddleware := r.jwtAuth()
+	{
+		auth.GET("/security-events", authMiddleware, r.auditHandler.ListSecurityEvents)
+		auth.GET("/activity-logs", authMiddleware, r.auditHandler.ListActivityLogs)
+	}
+}
+
 // setupUserRoutes 配置用户相关路由
 func (r *Router) setupUserRoutes(v1 *gin.RouterGroup) {
 	users := v1.Group("/users")
-	users.Use(middleware.JWTAuthMiddleware(middleware.JWTAuthConfig{
-		TokenService: r.tokenService,
-	}))
+	users.Use(r.jwtAuth())
 	{
 		// 用户详情包含邮箱等个人信息，限定只能读取自己的记录
 		users.GET("/:id", middleware.RequireOwnResource("id"), r.authHandler.GetUserByID)

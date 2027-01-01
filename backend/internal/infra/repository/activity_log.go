@@ -4,78 +4,133 @@ import (
 	"context"
 	"time"
 
-	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 	"gorm.io/gorm"
+
+	"github.com/shenfay/go-ddd-scaffold/internal/domain/activity"
+	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
 )
 
-// ActivityLog 活动日志实体（轻量级设计）
-type ActivityLog struct {
-	ID        string                 `json:"id" gorm:"primaryKey"`
-	UserID    string                 `json:"user_id" gorm:"not null;index:idx_user_id"`
-	Action    string                 `json:"action" gorm:"not null;index:idx_action"`
-	Metadata  map[string]interface{} `json:"metadata" gorm:"type:jsonb;default:'{}'::jsonb;serializer:json"`
-	CreatedAt time.Time              `json:"created_at" gorm:"not null;index:idx_created_at"`
+// ActivityLogPO 活动日志持久化对象（轻量级：只有用户、动作与元数据）
+//
+// 表结构以 migrations/006_create_activity_logs_table.up.sql 为准；
+// 索引在迁移中创建，此处的 index tag 只作声明用途。
+type ActivityLogPO struct {
+	ID        string            `gorm:"primaryKey;type:varchar(50)" json:"id"`
+	UserID    string            `gorm:"type:varchar(50);not null;index:idx_activity_logs_user_id" json:"user_id"`
+	Action    string            `gorm:"type:varchar(50);not null;index:idx_activity_logs_action" json:"action"`
+	Metadata  activity.Metadata `gorm:"type:jsonb;default:'{}'::jsonb;serializer:json" json:"metadata"`
+	CreatedAt time.Time         `gorm:"not null;index:idx_activity_logs_created_at_desc" json:"created_at"`
 }
 
-// TableName 指定表名
-func (ActivityLog) TableName() string {
+// TableName 指定表名为 activity_logs
+func (ActivityLogPO) TableName() string {
 	return "activity_logs"
 }
 
-// ActivityLogRepository 活动日志仓储实现接口
-type ActivityLogRepository interface {
-	// Create 创建活动日志
-	Create(ctx context.Context, log *ActivityLog) error
+// ToDomain 从持久化对象重建领域实体
+func (po *ActivityLogPO) ToDomain() *activity.ActivityLog {
+	metadata := po.Metadata
+	if metadata == nil {
+		metadata = activity.Metadata{}
+	}
 
-	// FindByUserID 根据用户 ID 查找日志
-	FindByUserID(ctx context.Context, userID string, limit int, offset int) ([]*ActivityLog, error)
-
-	// FindRecent 查找最近的日志
-	FindRecent(ctx context.Context, userID string, limit int) ([]*ActivityLog, error)
+	return &activity.ActivityLog{
+		ID:        po.ID,
+		UserID:    po.UserID,
+		Action:    po.Action,
+		Metadata:  metadata,
+		CreatedAt: po.CreatedAt,
+	}
 }
 
-// activityLogRepository GORM 实现
+// ToActivityLogPO 从领域模型转换
+func ToActivityLogPO(log *activity.ActivityLog) *ActivityLogPO {
+	metadata := log.Metadata
+	if metadata == nil {
+		metadata = activity.Metadata{}
+	}
+
+	return &ActivityLogPO{
+		ID:        log.ID,
+		UserID:    log.UserID,
+		Action:    log.Action,
+		Metadata:  metadata,
+		CreatedAt: log.CreatedAt,
+	}
+}
+
+// activityLogRepository 活动日志仓储的 GORM 实现
 type activityLogRepository struct {
 	db *gorm.DB
 }
 
-// NewActivityLogRepository 创建活动日志仓储
-func NewActivityLogRepository(db *gorm.DB) ActivityLogRepository {
+// NewActivityLogRepository 创建活动日志仓储；端口定义在领域层
+func NewActivityLogRepository(db *gorm.DB) activity.Repository {
 	return &activityLogRepository{db: db}
 }
 
-// Create 创建活动日志
-func (r *activityLogRepository) Create(ctx context.Context, log *ActivityLog) error {
+// Save 追加一条活动记录。
+//
+// 方法名与审计侧统一为 Save：原实现一个叫 Create、一个叫 Save，
+// 同为 append-only 记录表却在端口上两套动词，会让调用方先去猜命名而非理解语义。
+func (r *activityLogRepository) Save(ctx context.Context, log *activity.ActivityLog) error {
 	if log.ID == "" {
 		log.ID = utils.GenerateID()
 	}
 
-	return r.db.WithContext(ctx).Create(log).Error
+	return r.db.WithContext(ctx).Create(ToActivityLogPO(log)).Error
 }
 
-// FindByUserID 根据用户 ID 查找日志
-func (r *activityLogRepository) FindByUserID(ctx context.Context, userID string, limit int, offset int) ([]*ActivityLog, error) {
-	var logs []*ActivityLog
-
-	err := r.db.WithContext(ctx).
-		Where("user_id = ?", userID).
-		Order("created_at DESC").
-		Limit(limit).
-		Offset(offset).
-		Find(&logs).Error
-
-	return logs, err
+// activityLogRow 查询行：总数与当页数据来自同一条语句
+type activityLogRow struct {
+	ActivityLogPO
+	Total int64 `gorm:"column:total"`
 }
 
-// FindRecent 查找最近的日志
-func (r *activityLogRepository) FindRecent(ctx context.Context, userID string, limit int) ([]*ActivityLog, error) {
-	var logs []*ActivityLog
+// List 按条件分页查询活动记录并返回总条数。
+//
+// 原实现里的 FindRecent(userID, limit) 已删除：它与 List(Limit=n) 完全同义，
+// 保留两个入口只会让"最近活动"的排序规则有被改散的风险。
+func (r *activityLogRepository) List(ctx context.Context, q activity.Query) ([]*activity.ActivityLog, int64, error) {
+	normalized, err := q.Normalize()
+	if err != nil {
+		return nil, 0, err
+	}
 
-	err := r.db.WithContext(ctx).
-		Where("user_id = ?", userID).
+	table := ActivityLogPO{}.TableName()
+	build := r.db.WithContext(ctx).Table(table)
+	if normalized.UserID != "" {
+		build = build.Where("user_id = ?", normalized.UserID)
+	}
+	if len(normalized.Actions) > 0 {
+		build = build.Where("action IN ?", normalized.Actions)
+	}
+	if !normalized.TimeRange.From.IsZero() {
+		build = build.Where("created_at >= ?", normalized.TimeRange.From)
+	}
+	if !normalized.TimeRange.To.IsZero() {
+		build = build.Where("created_at < ?", normalized.TimeRange.To)
+	}
+
+	var rows []activityLogRow
+	if err := build.
+		Select(table + ".*, COUNT(*) OVER () AS total").
 		Order("created_at DESC").
-		Limit(limit).
-		Find(&logs).Error
+		Limit(normalized.Page.Limit).
+		Offset(normalized.Page.Offset).
+		Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
 
-	return logs, err
+	logs := make([]*activity.ActivityLog, 0, len(rows))
+	for i := range rows {
+		logs = append(logs, rows[i].ToDomain())
+	}
+
+	var total int64
+	if len(rows) > 0 {
+		total = rows[0].Total
+	}
+
+	return logs, total, nil
 }

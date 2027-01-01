@@ -40,6 +40,25 @@ func (s Status) String() string {
 // 不再重复塞进 metadata，避免同一事实存在两处且可能互相矛盾。
 type Metadata map[string]any
 
+// SafeSet 写入一项上下文：拒绝空白 key，值原样保存（不做二次序列化）。
+//
+// 返回是否真正写入，便于调用方察觉被丢弃的键。用指针接收者是为了让从数据库
+// 重建的记录（metadata 列可能为 NULL）也能惰性初始化后继续富化。
+//
+// 这条约束只在 SafeSet 一处把守，WithMetadata 与任何直接操作 Metadata 的写入点
+// 都走同一个入口，才不会出现"某个 listener 忘了过滤空 key"这类分散的口径差异。
+func (m *Metadata) SafeSet(key string, value any) bool {
+	if strings.TrimSpace(key) == "" {
+		return false
+	}
+	if *m == nil {
+		*m = make(Metadata, 4)
+	}
+	(*m)[key] = value
+
+	return true
+}
+
 // AuditLog 审计日志聚合根
 type AuditLog struct {
 	ID        string
@@ -102,18 +121,9 @@ func (l *AuditLog) FromRequest(ip, userAgent string) *AuditLog {
 	return l
 }
 
-// WithMetadata 追加一项上下文。
-//
-// 空 key 被忽略；Metadata 为 nil 时惰性初始化，使从数据库重建的记录
-// （其 metadata 列可能为 NULL）也能安全继续富化。
+// WithMetadata 追加一项上下文，链式返回自身；空 key 的处理规则集中在 Metadata.SafeSet。
 func (l *AuditLog) WithMetadata(key string, value any) *AuditLog {
-	if strings.TrimSpace(key) == "" {
-		return l
-	}
-	if l.Metadata == nil {
-		l.Metadata = make(Metadata, 4)
-	}
-	l.Metadata[key] = value
+	l.Metadata.SafeSet(key, value)
 
 	return l
 }

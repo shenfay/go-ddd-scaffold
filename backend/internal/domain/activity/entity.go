@@ -15,6 +15,23 @@ import (
 // 取值一律要求非敏感：这条轨迹会直接展示给终端用户。
 type Metadata map[string]any
 
+// SafeSet 写入一项上下文：拒绝空白 key，值原样保存（不做二次序列化）。
+//
+// 与审计侧同构但各自独立：两个上下文的保留策略不同，合用一份类型会让"活动
+// 轨迹能不能删"这类规则无处安放。指针接收者同样是为了让 NULL metadata 列重建
+// 出的记录也能惰性初始化。
+func (m *Metadata) SafeSet(key string, value any) bool {
+	if strings.TrimSpace(key) == "" {
+		return false
+	}
+	if *m == nil {
+		*m = make(Metadata, 4)
+	}
+	(*m)[key] = value
+
+	return true
+}
+
 // ActivityLog 活动日志聚合根
 type ActivityLog struct {
 	ID        string
@@ -51,15 +68,9 @@ func (l *ActivityLog) OccurredAt(t time.Time) *ActivityLog {
 	return l
 }
 
-// WithMetadata 追加一项上下文；空 key 被忽略，nil map 惰性初始化
+// WithMetadata 追加一项上下文，链式返回自身；空 key 与 nil map 的规则集中在 Metadata.SafeSet。
 func (l *ActivityLog) WithMetadata(key string, value any) *ActivityLog {
-	if strings.TrimSpace(key) == "" {
-		return l
-	}
-	if l.Metadata == nil {
-		l.Metadata = make(Metadata, 4)
-	}
-	l.Metadata[key] = value
+	l.Metadata.SafeSet(key, value)
 
 	return l
 }

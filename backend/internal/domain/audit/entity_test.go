@@ -77,6 +77,25 @@ func TestWithMetadataGuards(t *testing.T) {
 	assert.Equal(t, "account_locked", l.Metadata["reason"])
 }
 
+// TestMetadataSafeSet 写入约束的直接测试：SafeSet 是这套约束唯一的把守处，
+// 返回值与"不二次序列化"两点若只经 WithMetadata 间接覆盖，将来被绕过时无人报错。
+func TestMetadataSafeSet(t *testing.T) {
+	var m Metadata
+	assert.False(t, m.SafeSet("", "v"), "空白 key 应报告未写入")
+	assert.Nil(t, m, "被拒绝的 key 不应顺手分配 map")
+
+	assert.True(t, m.SafeSet("failed_attempts", 5))
+	require.NotNil(t, m)
+	assert.Equal(t, 5, m["failed_attempts"], "值应原样保存，而非序列化成字符串后落库")
+
+	ids := []string{"sid-1", "sid-2"}
+	assert.True(t, m.SafeSet("revoked_session_ids", ids))
+	assert.Equal(t, ids, m["revoked_session_ids"])
+
+	assert.True(t, m.SafeSet("failed_attempts", 6), "同名键允许覆盖为更新后的计数")
+	assert.Equal(t, 6, m["failed_attempts"])
+}
+
 // TestOccurredAt 异步写入必须显式带上事件发生时间，否则重试会让安全轨迹的时间轴漂移。
 func TestOccurredAt(t *testing.T) {
 	occurred := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)

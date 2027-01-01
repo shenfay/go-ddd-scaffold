@@ -34,6 +34,20 @@ func TestWithMetadataGuards(t *testing.T) {
 	assert.Equal(t, "mobile", l.Metadata["device"])
 }
 
+// TestMetadataSafeSet 与审计侧同一套写入约束，但各自把守自己的类型。
+func TestMetadataSafeSet(t *testing.T) {
+	var m Metadata
+	assert.False(t, m.SafeSet("   ", "v"))
+	assert.Nil(t, m, "被拒绝的 key 不应顺手分配 map")
+
+	assert.True(t, m.SafeSet("ip", "203.0.113.9"))
+	require.NotNil(t, m)
+
+	emails := []string{"a@b.com"}
+	assert.True(t, m.SafeSet("emails", emails))
+	assert.Equal(t, emails, m["emails"], "值应原样保存，供下游按类型取用")
+}
+
 // TestOccurredAtZeroKeepsConstructionTime 零值不应把活动时间的轴心抹到公元元年。
 func TestOccurredAtZeroKeepsConstructionTime(t *testing.T) {
 	occurred := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)

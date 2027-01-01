@@ -1,0 +1,138 @@
+package audit
+
+import (
+	"strings"
+	"time"
+
+	"github.com/shenfay/go-ddd-scaffold/pkg/utils"
+)
+
+// 审计日志是安全事件的不可变记录：一次登录、一次锁定、一次会话驱逐各成一条。
+//
+// 与用户聚合不同，这里没有"状态变更"可言——记录一旦写错，正确的做法是追加一条
+// 更正记录，而不是修改历史。因此本聚合刻意不提供 Update/Delete 方法，仓储端口也只有
+// Save 与 List；若将来出现"必须改写审计"的需求，说明它不该进审计表。
+
+// Status 审计事件的结果状态，取值与 audit_logs.status 列一致
+type Status string
+
+const (
+	// StatusSuccess 操作成功完成
+	StatusSuccess Status = "SUCCESS"
+	// StatusFailed 操作被拒绝或失败；账号接管线索集中在此状态
+	StatusFailed Status = "FAILED"
+)
+
+// Valid 判断状态取值是否落在允许的枚举内
+func (s Status) Valid() bool {
+	return s == StatusSuccess || s == StatusFailed
+}
+
+// String 便于直接拼入日志与 SQL 参数
+func (s Status) String() string {
+	return string(s)
+}
+
+// Metadata 事件特有的结构化上下文。
+//
+// 只放该事件独有的信息（失败原因、被驱逐的会话 ID、失败次数等）；
+// IP、User-Agent、设备/浏览器/操作系统由 AuditLog 的独立列承载，
+// 不再重复塞进 metadata，避免同一事实存在两处且可能互相矛盾。
+type Metadata map[string]any
+
+// AuditLog 审计日志聚合根
+type AuditLog struct {
+	ID        string
+	UserID    string
+	Email     string
+	Action    string
+	Status    Status
+	IP        string
+	UserAgent string
+	Device    string
+	Browser   string
+	OS        string
+	Metadata  Metadata
+	CreatedAt time.Time
+}
+
+// NewSuccess 构造一条成功状态的审计记录
+func NewSuccess(userID, email, action string) *AuditLog {
+	return newLog(userID, email, action, StatusSuccess)
+}
+
+// NewFailed 构造一条失败状态的审计记录
+func NewFailed(userID, email, action string) *AuditLog {
+	return newLog(userID, email, action, StatusFailed)
+}
+
+// newLog 是审计记录唯一的业务创建入口：ID 与时间戳在此定稿，
+// 之后不再变化，因此调用方无法产出一条"没有 ID 或没有发生时间"的记录。
+func newLog(userID, email, action string, status Status) *AuditLog {
+	return &AuditLog{
+		ID:        utils.GenerateID(),
+		UserID:    userID,
+		Email:     email,
+		Action:    strings.TrimSpace(action),
+		Status:    status,
+		Metadata:  make(Metadata, 4),
+		CreatedAt: utils.Now(),
+	}
+}
+
+// FromRequest 记录请求来源，并顺带解析出设备/浏览器/操作系统。
+//
+// User-Agent 解析放在领域侧而非各写入点，是为了让每条带请求上下文的审计记录
+// 拥有完全一致的解析结果，省下逐处重复的 ParseUserAgent 调用。
+// 没有 UA 时相关列保持为空：宁缺毋滥，写进一套解析失败的 Unknown
+// 会让下游把"没采集到"误读成"采到了但认不出来"。
+func (l *AuditLog) FromRequest(ip, userAgent string) *AuditLog {
+	l.IP = strings.TrimSpace(ip)
+	l.UserAgent = userAgent
+
+	if userAgent == "" {
+		return l
+	}
+
+	ua := utils.ParseUserAgent(userAgent)
+	l.Device = ua.Device
+	l.Browser = ua.Browser
+	l.OS = ua.OS
+
+	return l
+}
+
+// WithMetadata 追加一项上下文。
+//
+// 空 key 被忽略；Metadata 为 nil 时惰性初始化，使从数据库重建的记录
+// （其 metadata 列可能为 NULL）也能安全继续富化。
+func (l *AuditLog) WithMetadata(key string, value any) *AuditLog {
+	if strings.TrimSpace(key) == "" {
+		return l
+	}
+	if l.Metadata == nil {
+		l.Metadata = make(Metadata, 4)
+	}
+	l.Metadata[key] = value
+
+	return l
+}
+
+// OccurredAt 用调用方掌握的业务发生时间覆盖 CreatedAt。
+//
+// 审计记录由异步任务落库，任务重试会让"入库时间"晚于"事件发生时间"；
+// 领域事件自带 Timestamp，写入方显式传入后，安全轨迹的时间轴才可信。
+// 传入零值时保持构造时刻，不给调用方制造"抹掉时间"的机会。
+func (l *AuditLog) OccurredAt(t time.Time) *AuditLog {
+	if t.IsZero() {
+		return l
+	}
+	l.CreatedAt = t
+
+	return l
+}
+
+// HasFailed 报告该记录是否为失败事件，供统计与告警逻辑复用
+func (l *AuditLog) HasFailed() bool {
+	return l.Status == StatusFailed
+}

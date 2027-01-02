@@ -8,7 +8,7 @@ on:
 
 jobs:
   # lint job 暂挂：官方 golangci-lint release 仍是 go1.26 构建，对 go.mod 的
-  # go 1.27.4 会在加载配置前拒绝运行。配置基线已在 backend/.golangci.yml 备好，
+  # go 1.27.5 会在加载配置前拒绝运行。配置基线已在 backend/.golangci.yml 备好，
   # linter 兼容后加一步 `golangci-lint run -c .golangci.yml` 即可。
   test:
     runs-on: ubuntu-latest
@@ -45,7 +45,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v7
       with:
-        # 版本以 backend/go.mod 的 go 指令为准（当前 1.27.4）；
+        # 版本以 backend/go.mod 的 go 指令为准（当前 1.27.5）；
         # 硬编码 '1.21' 会在 go mod download 阶段直接失败
         go-version-file: backend/go.mod
         cache: true

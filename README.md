@@ -45,7 +45,7 @@
 ### 前置要求
 
 - Go 1.27+
-- PostgreSQL 14+（仓库的 compose 使用 15-alpine）
+- PostgreSQL 14+（仓库的 compose 使用 pgvector/pgvector:pg19，内置 pgvector 向量扩展）
 - Redis 7+
 - Docker & Docker Compose（可选）
 

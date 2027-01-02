@@ -32,10 +32,12 @@ x-backend-build: &backend-build
 services:
   # PostgreSQL 数据库
   postgres:
-    # 17-alpine：15 已落后多个大版本。注意 PG 大版本的数据目录不兼容，
+    # pgvector/pgvector:pg19 —— 官方 postgres 镜像不带向量扩展，此镜像由 pgvector 作者维护
+    # （Debian 基、预装 vector 扩展 1.0.x），需要时 CREATE EXTENSION vector 即用。
+    # 直接取最新大版本：大版本间数据目录不兼容、升级需 dump/restore，新环境一次性到位；
     # 老环境首次切换需 docker compose down -v 重建卷（模板项目无存量数据，
-    # 下游有数据时走 pg_dumpall 迁移）
-    image: postgres:17-alpine
+    # 下游有数据时走 pg_dump/restore 或 pg_upgrade）
+    image: pgvector/pgvector:pg19
     container_name: ddd-scaffold-postgres
     restart: unless-stopped
     environment:

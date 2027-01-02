@@ -384,7 +384,7 @@ services:
 
   # PostgreSQL
   postgres:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg19
     container_name: ddd-scaffold-postgres
     restart: unless-stopped
     environment:

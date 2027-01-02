@@ -251,7 +251,7 @@ docker image prune -a
 |------|----------|------|
 | `development` | golang:1.27-alpine | 源码 + 依赖缓存，供 compose 挂载热重载 |
 | `builder` | golang:1.27-alpine | `/app/api`、`/app/worker`、`/app/cli`（`CGO_ENABLED=0` + `-ldflags="-w -s"`） |
-| 最终镜像 | alpine:latest | 三个二进制 + `migrations/` + `configs/*.yaml`，以非 root 用户 `appuser` 运行 |
+| 最终镜像 | alpine:3.24 | 三个二进制 + `migrations/` + `configs/*.yaml`，以非 root 用户 `appuser` 运行 |
 
 **构建**（context 必须是仓库根，Dockerfile 内写的是 `COPY backend/...`）：
 

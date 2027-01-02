@@ -66,7 +66,7 @@ RUN cd backend && CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/cli
 # 最终镜像
 # 钉定版本而非 latest：latest 会随上游滚动，同一份代码在不同日期构建出的运行时不同，
 # 回归无法复现
-FROM alpine:3.21
+FROM alpine:3.24
 
 # 安装必要的运行时依赖
 RUN apk add --no-cache ca-certificates tzdata
